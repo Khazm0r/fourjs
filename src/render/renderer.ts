@@ -9,14 +9,13 @@ import {
   normalize,
   ortho,
   perspective,
-  scaling,
   transformDir,
   transformPoint,
 } from '../math';
 import { MESH_TYPES, colorToLinear, resolve } from '../schema';
 import { animate, hasAnimations } from '../anim';
 import { geometryFor } from '../geometry';
-import { bounds, isVisible, shapeScale, worldMatrix } from '../query';
+import { bounds, isVisible, shapeMatrix, worldMatrix } from '../query';
 import { MAX_LIGHTS, SHADER, SHADOW_SHADER } from './shader';
 
 const SAMPLE_COUNT = 4;
@@ -552,7 +551,7 @@ export class Renderer {
         if (node.type !== type) continue;
         const o = draws.length * OBJECT_STRIDE_FLOATS;
         const props = resolve(node);
-        const model = multiply(worldMatrix(nodes, node.id), scaling(shapeScale(node)));
+        const model = multiply(worldMatrix(nodes, node.id), shapeMatrix(node));
         const color = colorToLinear(str(props['color'], '#ccc'));
         data.set(model, o + O_MODEL);
         data.set(normalMatrix(model), o + O_NORMAL);

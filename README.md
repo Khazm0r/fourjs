@@ -58,16 +58,17 @@ Short forms that save repetition when building:
 
 Placement without arithmetic:
 
-- `+trunk cylinder h=1.2 bottom=0` rests it on the ground instead of `pos.y=.6`
-- `+crown cone h=2 on=trunk` puts it on top of `trunk`
-- `=cam fit=all` moves the camera so everything is in view
+- `+trunk cylinder h=1.2 xz=5,-1 bottom=0` rests it on the ground at x 5, z -1
+- `+crown cone h=2 on=trunk` puts it on top of `trunk`, centred on it
+- `+ramp wedge size=1,.5,2 rise=-z` chooses the side a ramp is high on, `ridge=x` the axis of a gable
+- `=cam fit=all` moves the camera so everything fills the frame
 - `+tree2 ^tree pos.x=4 scale=1.5` copies a group with its children
 
 Motion without a render loop:
 
 - `+spin anim target=car prop=rot.y to=360 dur=4` turns `car` forever
 - `loop=once|pingpong`, `ease=in|out|inout`, `delay=` and `from=` shape it
-- `at 1.5 view` answers for that second of the animation instead of now
+- queries answer for second 0 so they repeat; `at 1.5 view` looks at that second, `at now view` at the live moment
 
 Seeing without an image:
 
@@ -147,7 +148,8 @@ The full design, the scene model and every module contract are in
 ## MCP server
 
 An agent can drive a scene through the Model Context Protocol. The server offers
-two tools, so the tool list an agent carries stays small:
+two tools, and the description of `four` holds the whole language reference, so an
+agent can start without a `help` call:
 
 - `four` takes a batch of commands and returns the reply
 - `shot` returns a PNG of the scene for the cases where text is not enough

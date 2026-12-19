@@ -1,5 +1,7 @@
 import { MESH_TYPES, TYPES, coerce, isDefault, resolve, suggest } from './schema';
-import { bounds, shapeScale, unitHalf } from './query';
+import { bounds, shapeScale, solidIds, unitHalf, worldMatrix } from './query';
+import { cross, invert, normalize, transformPoint } from './math';
+import type { Vec3 } from './math';
 import type { ApplyResult, NodeType, Nodes, Op, OpError, PropSpec, Raw, SceneNode, Value } from './types';
 
 const ID_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
@@ -69,11 +71,13 @@ function applyProps(
   type: NodeType,
   base: Readonly<Props>,
   raw: Readonly<Record<string, Raw>>,
+  aspect: number,
 ): { props: Props; error?: string } {
   const specs = TYPES[type];
   const props: Props = { ...base };
   const errors: string[] = [];
   const helpers: Record<string, Raw> = {};
+  const hadPos = base['pos'] !== undefined || Object.keys(raw).some((k) => k === 'pos' || k.startsWith('pos.'));
   for (const key of Object.keys(raw)) {
     const value = raw[key] as Raw;
     if (HELPERS[key]?.(type)) {
@@ -114,7 +118,7 @@ function applyProps(
   }
   // Helpers run last, so they see the size and scale given in the same line.
   try {
-    applyHelpers(draft, id, type, props, helpers);
+    applyHelpers(draft, id, type, props, helpers, aspect, hadPos);
   } catch (e) {
     errors.push(e instanceof Error ? e.message : String(e));
   }
@@ -125,11 +129,13 @@ const isMeshType = (type: NodeType): boolean => (MESH_TYPES as readonly string[]
 
 /**
  * Input-only keys that are turned into stored props. They save an agent arithmetic:
- * `bottom` and `on` place a mesh by its underside, `fit` aims a camera.
+ * `xz` sets a position without a height, `bottom` and `on` place a mesh by its
+ * underside, `fit` aims a camera.
  */
 const HELPERS: Readonly<Record<string, (type: NodeType) => boolean>> = {
   bottom: isMeshType,
   on: isMeshType,
+  xz: (type) => isMeshType(type) || type === 'group',
   fit: (type) => type === 'camera',
 };
 
@@ -142,55 +148,108 @@ function halfHeight(type: NodeType, props: Readonly<Props>): number {
   return unitHalf(node)[1] * shapeScale(node)[1] * Math.abs(scale[1] ?? 1);
 }
 
-function applyHelpers(draft: Draft, id: string, type: NodeType, props: Props, helpers: Readonly<Record<string, Raw>>): void {
+function applyHelpers(
+  draft: Draft,
+  id: string,
+  type: NodeType,
+  props: Props,
+  helpers: Readonly<Record<string, Raw>>,
+  aspect: number,
+  hadPos: boolean,
+): void {
+  const setPos = (change: (pos: number[]) => void): void => {
+    const spec = TYPES[type]['pos'] as PropSpec;
+    const pos = ((props['pos'] ?? spec.def) as readonly number[]).slice();
+    change(pos);
+    const next = coerce(spec, pos, 'pos');
+    if (isDefault(spec, next)) delete props['pos'];
+    else props['pos'] = next;
+  };
+
+  if ('xz' in helpers) {
+    const v = coerce({ kind: 'vec2', def: [0, 0], doc: '' }, helpers['xz'] as Raw, 'xz') as readonly number[];
+    setPos((pos) => {
+      pos[0] = v[0] as number;
+      pos[2] = v[1] as number;
+    });
+  }
+
   if ('bottom' in helpers && 'on' in helpers) throw new Error('use bottom or on, not both');
-  let floor: number | undefined;
-  if ('bottom' in helpers) floor = coerce(NUM, helpers['bottom'] as Raw, 'bottom') as number;
+  if ('bottom' in helpers) {
+    const floor = coerce(NUM, helpers['bottom'] as Raw, 'bottom') as number;
+    setPos((pos) => {
+      pos[1] = floor + halfHeight(type, props);
+    });
+  }
   if ('on' in helpers) {
     const otherId = String(helpers['on']);
     const other = draft.get(otherId);
     if (!other) throw new Error(noNode(draft, otherId));
     if (!isMeshType(other.type)) throw new Error(`on needs a mesh, '${otherId}' is ${article(other.type)}`);
-    if (other.props['parent'] !== props['parent']) throw new Error(`on needs '${id}' and '${otherId}' in the same group`);
-    const pos = resolve(other)['pos'] as readonly number[];
-    floor = (pos[1] ?? 0) + halfHeight(other.type, other.props);
+    if (otherId === id) throw new Error(`'${id}' cannot rest on itself`);
+    // The middle of the other mesh's top in world space, brought into this node's parent space.
+    const box = bounds(draft, [otherId]);
+    if (!box) throw new Error(`on needs a mesh, '${otherId}' is ${article(other.type)}`);
+    let top: Vec3 = [(box.min[0] + box.max[0]) / 2, box.max[1], (box.min[2] + box.max[2]) / 2];
+    const parent = props['parent'];
+    if (typeof parent === 'string') {
+      const inverse = invert(worldMatrix(draft, parent));
+      if (!inverse) throw new Error(`cannot place inside '${parent}': its scale is zero`);
+      top = transformPoint(inverse, top);
+    }
+    // A node that was given no position of its own is also centred on the other one.
+    const centre = !hadPos && !('xz' in helpers);
+    setPos((pos) => {
+      if (centre) {
+        pos[0] = top[0];
+        pos[2] = top[2];
+      }
+      pos[1] = top[1] + halfHeight(type, props);
+    });
   }
-  if (floor !== undefined) {
-    const spec = TYPES[type]['pos'] as PropSpec;
-    const pos = ((props['pos'] ?? spec.def) as readonly number[]).slice();
-    pos[1] = floor + halfHeight(type, props);
-    const next = coerce(spec, pos, 'pos');
-    if (isDefault(spec, next)) delete props['pos'];
-    else props['pos'] = next;
-  }
+
   if ('fit' in helpers) {
     const what = String(helpers['fit']);
     if (what !== 'all' && !draft.has(what)) throw new Error(noNode(draft, what));
     // `all` leaves out planes: a wide ground would push the camera so far back that nothing else is visible.
-    const solids = [...draft.values()].filter((n) => isMeshType(n.type) && n.type !== 'plane').map((n) => n.id);
-    const box = bounds(draft, what !== 'all' ? [what] : solids.length > 0 ? solids : []);
+    const solids = solidIds(draft);
+    const box = bounds(draft, what !== 'all' ? [what] : solids);
     if (!box) throw new Error(what === 'all' ? 'nothing to fit' : `'${what}' has nothing to fit`);
     const cam = resolve({ id: '', type, props });
-    const eye = cam['pos'] as readonly number[];
-    const target = cam['target'] as readonly number[];
-    let dir = [0, 1, 2].map((i) => (eye[i] as number) - (target[i] as number));
-    let len = Math.hypot(...dir);
-    if (len < 1e-9) {
-      dir = [4, 3, 6];
-      len = Math.hypot(...dir);
+    const eye = cam['pos'] as unknown as Vec3;
+    const target = cam['target'] as unknown as Vec3;
+    // Same camera axes as math.lookAt: z points from the target back to the eye.
+    let z = normalize([eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]]);
+    if (z[0] === 0 && z[1] === 0 && z[2] === 0) z = normalize([4, 3, 6]);
+    let x = cross([0, 1, 0], z);
+    if (Math.hypot(x[0], x[1], x[2]) < 1e-6) x = cross([0, 0, -1], z);
+    x = normalize(x);
+    const y = cross(z, x);
+    const centre: Vec3 = [(box.min[0] + box.max[0]) / 2, (box.min[1] + box.max[1]) / 2, (box.min[2] + box.max[2]) / 2];
+    const tanV = Math.tan(((cam['fov'] as number) * Math.PI) / 360);
+    const tanH = tanV * aspect;
+    // The smallest distance at which every corner of the box is inside the frame.
+    let dist = 0;
+    for (let c = 0; c < 8; c++) {
+      const r: Vec3 = [
+        (c & 1 ? box.max[0] : box.min[0]) - centre[0],
+        (c & 2 ? box.max[1] : box.min[1]) - centre[1],
+        (c & 4 ? box.max[2] : box.min[2]) - centre[2],
+      ];
+      const px = r[0] * x[0] + r[1] * x[1] + r[2] * x[2];
+      const py = r[0] * y[0] + r[1] * y[1] + r[2] * y[2];
+      const pz = r[0] * z[0] + r[1] * z[1] + r[2] * z[2];
+      dist = Math.max(dist, pz + Math.abs(px) / tanH, pz + Math.abs(py) / tanV);
     }
-    const centre = [0, 1, 2].map((i) => ((box.min[i] as number) + (box.max[i] as number)) / 2);
-    const radius = Math.max(0.01, Math.hypot(...[0, 1, 2].map((i) => (box.max[i] as number) - (box.min[i] as number))) / 2);
-    // Far enough for the bounding sphere to fit the vertical angle, which also fits any frame at least as wide as high.
-    const dist = (radius / Math.sin(((cam['fov'] as number) * Math.PI) / 360)) * 1.05;
+    dist = Math.max(dist * 1.08, (cam['near'] as number) * 2);
     const set = (key: string, v: number[]): void => {
       const spec = TYPES[type][key] as PropSpec;
       const next = coerce(spec, v.map(round2), key);
       if (isDefault(spec, next)) delete props[key];
       else props[key] = next;
     };
-    set('target', centre);
-    set('pos', centre.map((c, i) => c + ((dir[i] as number) / len) * dist));
+    set('target', [...centre]);
+    set('pos', [centre[0] + z[0] * dist, centre[1] + z[1] * dist, centre[2] + z[2] * dist]);
   }
 }
 
@@ -244,7 +303,7 @@ function checkAnim(draft: Draft, id: string): string | undefined {
   return names.includes(path.slice(dot + 1)) ? undefined : `unknown component '${path.slice(dot + 1)}' of ${name}; use ${names.join(',')}`;
 }
 
-function applyOp(draft: Draft, op: Op): string | undefined {
+function applyOp(draft: Draft, op: Op, aspect: number): string | undefined {
   switch (op.op) {
     case 'add': {
       const { id } = op;
@@ -264,7 +323,7 @@ function applyOp(draft: Draft, op: Op): string | undefined {
         const known = Object.keys(TYPES).filter((t) => t !== 'scene');
         return `unknown type '${String(type)}'${hint(String(type), known)}`;
       }
-      const res = applyProps(draft, id, type as NodeType, base, op.props ?? {});
+      const res = applyProps(draft, id, type as NodeType, base, op.props ?? {}, aspect);
       draft.set(id, makeNode(id, type as NodeType, res.props));
       const copyProblem = op.like === undefined ? undefined : copySubtree(draft, op.like, id);
       return res.error ?? copyProblem ?? checkAnim(draft, id);
@@ -273,7 +332,7 @@ function applyOp(draft: Draft, op: Op): string | undefined {
       const node = draft.get(op.id);
       if (!node) return noNode(draft, op.id);
       if (!op.props || Object.keys(op.props).length === 0) return 'nothing to set';
-      const res = applyProps(draft, node.id, node.type, node.props, op.props);
+      const res = applyProps(draft, node.id, node.type, node.props, op.props, aspect);
       if (res.error !== undefined) return res.error;
       draft.set(node.id, makeNode(node.id, node.type, res.props));
       return checkAnim(draft, node.id);
@@ -336,12 +395,13 @@ export class Scene {
     return this.current.rev;
   }
 
-  apply(ops: readonly Op[]): ApplyResult {
+  /** `aspect` is the width / height of the frame a camera `fit` should fill. Default 16:9. */
+  apply(ops: readonly Op[], aspect = 16 / 9): ApplyResult {
     if (ops.length === 0) return { ok: true, rev: this.rev };
     const draft: Draft = new Map(this.nodes);
     const errors: OpError[] = [];
     ops.forEach((op, index) => {
-      const msg = applyOp(draft, op);
+      const msg = applyOp(draft, op, aspect);
       if (msg !== undefined) errors.push({ index, msg });
     });
     if (errors.length > 0) return { ok: false, errors };

@@ -33,9 +33,10 @@ Per type:
 - `cylinder`: `r` num = .5 (> 0), `h` num = 1 (> 0), axis along Y, centred
 - `plane`: `size` vec2 = 10,10 (each > 0), width (X) and depth (Z), lies in XZ, faces +Y
 - `cone`: `r` num = .5 (> 0) base radius, `h` num = 1 (> 0), axis along Y, tip up, centred
-- `wedge`: `size` vec3 = 1,1,1 (each > 0), a ramp inside that box: floor level at -X, full height at +X
+- `wedge`: `size` vec3 = 1,1,1 (each > 0), a ramp inside that box; `rise` enum +x|-x|+z|-z = +x is
+  the side it is high on, the opposite side is at floor level. `size` stays in the node's axes.
 - `prism`: `size` vec3 = 1,1,1 (each > 0), a gable inside that box: full width at the bottom,
-  ridge along Z at the top
+  ridge at the top along `ridge` enum z|x = z
 - `group`: transform props only
 - `light`: `kind` enum sun|point = sun, `pos` vec3 = 0,0,0 (point), `dir` vec3 = -1,-2,-1
   (direction a sun shines in), `color` color = #fff, `intensity` num = 1 (>= 0),
@@ -48,7 +49,8 @@ Per type:
   `dur` num = 1 (> 0, seconds for one pass), `delay` num = 0 (>= 0), `loop` enum
   repeat|once|pingpong = repeat, `ease` enum linear|in|out|inout = linear.
   The stored scene never changes: `get`, `ls` and `diff` show it as written. The renderer,
-  `bounds`, `pick`, `view` and snapshots show the scene at the host's clock. Before `delay`
+  `bounds`, `pick`, `view` and snapshots show the scene at second 0 unless a moment is given; the
+  live renderer shows it at the host's clock. Before `delay`
   has passed the target keeps its stored value. An anim whose target is removed is inert.
 - `scene`: `bg` color = #1a1d23, `ambient` num = .25 (>= 0), `cam` ref to a camera = none
 
@@ -61,13 +63,15 @@ renderer uses one built-in sun with the light defaults.
 These keys are accepted in `+` and `=` lines and turned into stored props, so they never
 show up in `get`:
 
+- `xz=x,z` on a mesh or group: sets `pos.x` and `pos.z` and leaves the height alone.
 - `bottom=y` on a mesh: sets `pos.y` so its underside rests at height `y`. Uses the size and
   scale given in the same line and ignores rotation.
-- `on=id` on a mesh: like `bottom`, at the top of mesh `id`. Both must be in the same group.
+- `on=id` on a mesh: like `bottom`, at the top of mesh `id`, wherever in the tree both are. A node
+  with no position of its own (no `pos`, no `xz`) is also centred on `id`.
 - `fit=all` or `fit=id` on a camera: moves `pos` and `target` so the bounding sphere of
-  everything, or of `id` and what is below it, fills the view. `all` leaves out planes, so a wide
-  ground does not push the camera away. The viewing direction is kept.
-  It fits the vertical angle, so it also fits any frame at least as wide as it is high.
+  everything, or of `id` and what is below it, fills the frame with a small margin. `all` leaves
+  out planes, so a wide ground does not push the camera away. The viewing direction is kept.
+  The frame's shape comes from the host (`exec(scene, input, { aspect })`), 16:9 by default.
 
 ### Values
 
@@ -104,14 +108,17 @@ Edits:
 Queries (never change the scene):
 - `ls`               one line: `id:type` per node, `id:type@parent` for children. `scene` is not listed.
 - `get [id ...]`     nodes as replayable edit lines; all nodes when no id is given
-- `bounds [id ...]`  world-space box of each id including descendants; whole scene when no id
+- `bounds [id ...]`  world-space box of each id including descendants; without ids every mesh
+                     except planes (all of them if there are only planes), like `fit=all`
 - `pick u,v`         the node under a point of the frame; `u`,`v` are 0..1 from the top left
 - `view [id ...]`    what the active camera sees, sampled with a grid of rays; with ids only
                      those nodes and what is below them, without the `bg` line
-- `at <seconds> bounds|pick|view ...`  run that query at a chosen moment instead of now
+- `at <seconds|now> bounds|pick|view ...`  run that query at a chosen second, or at the host's
+                     clock with `now`. Without `at` these queries look at second 0, so they repeat.
 - `diff <rev>`       edit lines that turn revision `<rev>` into the current scene
 - `rev`              current revision
-- `help [type]`      grammar summary, or the props of one type with defaults
+- `help [type|all]`  grammar summary, the props of one type with defaults, or with `all` both
+                     for every type in one reply
 
 History (must be the only line of a batch):
 - `undo [n]`, `redo [n]`
@@ -149,8 +156,8 @@ Query output formats:
 - `pick .5,.5` -> `ball d=7.21 at=.3,.62,1.9` (distance from the camera, world position of the hit), or `none`.
 - `view` -> one line per node the camera sees, largest first: `id cover% x=from:to y=from:to`,
   where cover is the share of the frame and x/y the frame box (0..1 from the top left) of the
-  visible part. ` vis=60%` is appended when other nodes hide part of it. Then `hidden a b`
-  (in the frame but fully covered), `offscreen c d` (not in the frame), and `bg 40%`.
+  visible part. ` vis=60%` is appended when other nodes hide part of it. Then `hidden a<w b<w`
+  (in the frame but fully covered, each with the node that covers most of it), `offscreen c d` (not in the frame), and `bg 40%`.
   The frame's aspect ratio comes from the host (`exec(scene, input, { aspect })`), 16:9 by default.
   Both commands run on the CPU against the exact primitives, so they need no GPU.
 - `rev` -> `r5`

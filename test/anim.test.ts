@@ -90,15 +90,16 @@ describe('anim in the language', () => {
     expect(animate(s.nodes, 1).get('a')).toBeDefined();
   });
 
-  it('uses the host clock for queries and `at` for a chosen moment', () => {
+  it('looks at second 0 by default, at a chosen moment with `at`, at the host clock with `at now`', () => {
     const s = scene('+cam camera pos=0,0,5 target=0 fov=90; +b box; +a anim target=b prop=pos.x to=100 dur=10 loop=once');
     expect(exec(s, 'pick .5,.5', { aspect: 1 })).toBe('b d=4.5 at=0,0,.5');
-    expect(exec(s, 'pick .5,.5', { aspect: 1, time: 5 })).toBe('none');
+    expect(exec(s, 'pick .5,.5', { aspect: 1, time: 5 })).toBe('b d=4.5 at=0,0,.5');
+    expect(exec(s, 'at now pick .5,.5', { aspect: 1, time: 5 })).toBe('none');
     expect(exec(s, 'at 5 pick .5,.5', { aspect: 1 })).toBe('none');
     expect(exec(s, 'at 0 view', { aspect: 1, time: 5 })).toContain('b ');
     expect(exec(s, 'at 5 view', { aspect: 1 })).toBe('offscreen b\nbg 100%');
-    expect(exec(s, 'at x view')).toBe('err L1 expected at <seconds> bounds|pick|view ..');
-    expect(exec(s, 'at 2 ls')).toBe('err L1 expected at <seconds> bounds|pick|view ..');
+    expect(exec(s, 'at x view')).toBe('err L1 expected at <seconds|now> bounds|pick|view ..');
+    expect(exec(s, 'at 2 ls')).toBe('err L1 expected at <seconds|now> bounds|pick|view ..');
   });
 
   it('documents itself', () => {

@@ -1,6 +1,6 @@
 // Read-only spatial queries over a scene's node map.
 
-import { compose, identity, multiply, transformPoint } from './math';
+import { compose, identity, multiply, scaling, transformPoint } from './math';
 import type { Mat4, Vec3 } from './math';
 import { resolve, MESH_TYPES } from './schema';
 import type { Bounds, Nodes, SceneNode, Value } from './types';
@@ -100,6 +100,27 @@ export function childrenOf(nodes: Nodes, id: string): string[] {
   return out;
 }
 
+/**
+ * Turns the unit geometry into this mesh: its size and, for a wedge or prism, the way it faces.
+ * `size` always names the node's own X, Y and Z extent, whichever way the shape is turned.
+ */
+export function shapeMatrix(node: SceneNode): Mat4 {
+  const s = shapeScale(node);
+  const facing = node.type === 'wedge' ? node.props['rise'] : node.type === 'prism' ? node.props['ridge'] : undefined;
+  const turn = facing === '-x' ? 180 : facing === '+z' ? -90 : facing === '-z' || facing === 'x' ? 90 : 0;
+  if (turn === 0) return scaling(s);
+  // After a quarter turn the unit shape's X runs along Z, so its X and Z sizes swap.
+  const inner: Vec3 = turn === 180 ? s : [s[2], s[1], s[0]];
+  return multiply(compose(ZERO, [0, turn, 0], ONE), scaling(inner));
+}
+
+/** Ids of every mesh that is not a plane: what "the things in the scene" means when a ground is in it. */
+export function solidIds(nodes: Nodes): string[] {
+  const out: string[] = [];
+  for (const n of nodes.values()) if (isMesh(n) && n.type !== 'plane') out.push(n.id);
+  return out;
+}
+
 /** Half extents of the unit geometry on each axis. */
 export function unitHalf(node: SceneNode): Vec3 {
   switch (node.type) {
@@ -143,12 +164,11 @@ export function bounds(nodes: Nodes, ids: readonly string[]): Bounds | null {
     const node = nodes.get(id);
     if (!node || !isMesh(node)) continue;
     found = true;
-    const m = worldMatrix(nodes, id);
-    const s = shapeScale(node);
+    const m = multiply(worldMatrix(nodes, id), shapeMatrix(node));
     const h = unitHalf(node);
-    const hx = h[0] * s[0];
-    const hy = h[1] * s[1];
-    const hz = h[2] * s[2];
+    const hx = h[0];
+    const hy = h[1];
+    const hz = h[2];
     for (let c = 0; c < 8; c++) {
       const p = transformPoint(m, [c & 1 ? hx : -hx, c & 2 ? hy : -hy, c & 4 ? hz : -hz]);
       for (let k = 0; k < 3; k++) {

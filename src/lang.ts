@@ -3,14 +3,17 @@
 import type { Nodes, NodeType, Op, PropSpec, Raw, SceneNode } from './types';
 import { Scene } from './scene';
 import { MESH_TYPES, TYPES, TYPE_NOTES, formatDefault, formatNum, formatValue, suggest } from './schema';
-import { bounds, childrenOf } from './query';
+import { bounds, childrenOf, solidIds } from './query';
 import { pick, view } from './look';
 import { animate } from './anim';
 
 export interface ExecOptions {
   /** Width / height of the frame, used by `pick` and `view`. Default 16:9. */
   aspect?: number;
-  /** The host's clock in seconds: the moment `bounds`, `pick` and `view` look at. Default 0. */
+  /**
+   * The host's clock in seconds. `bounds`, `pick` and `view` look at second 0 unless told
+   * otherwise, so two calls give the same answer; `at now ...` looks at this moment.
+   */
   time?: number;
 }
 
@@ -27,7 +30,7 @@ type Query =
   | { cmd: 'get'; ids: string[] }
   | { cmd: 'bounds'; ids: string[] }
   | { cmd: 'diff'; rev: number; from?: Nodes }
-  | { cmd: 'help'; type?: NodeType };
+  | { cmd: 'help'; type?: NodeType; all?: boolean };
 
 interface Problem {
   line: number;
@@ -202,12 +205,12 @@ function helpText(): string {
     '+id type k=v ..  add; +par/id = child of par; +id ^src k=v copies src; +id k=v copies the previous + line',
     '=id,id2 k=v ..   set',
     '-id,id2          remove, descendants too',
-    'ls | get [id ..] | bounds [id ..] | diff <rev> | rev | help [type]',
-    'pick u,v  node under a frame point, 0..1 from top left | view [id ..]  what the camera sees: id cover% x=from:to y=from:to [vis=%]',
+    'ls | get [id ..] | bounds [id ..] (no id: all but planes) | diff <rev> | rev | help [type|all]',
+    'pick u,v  node under a frame point, 0..1 from top left | view [id ..]  what the camera sees: id cover% x=from:to y=from:to [vis=%], hidden a<b = a is behind b',
     'undo [n] | redo [n]  only line of a batch',
-    'motion: +spin anim target=id prop=rot.y to=360 dur=4 drives one number over time | at 1.5 view|pick|bounds  looks at that second',
+    'motion: +spin anim target=id prop=rot.y to=360 dur=4 drives one number over time; queries look at second 0, at 1.5 view|pick|bounds at that second, at now .. at the live moment',
     'lines split on newline or ; edits of a batch are atomic: ok r<rev>, or err L<n> msg per problem and nothing changes; a bad query line only fails itself',
-    'place: bottom=y rests a mesh on height y, on=id on top of id (same group); =cam fit=all|id frames it; +b ^a copies a with its children as b_child',
+    'place: xz=x,z position without height; bottom=y rests a mesh on height y; on=id on top of id, centred on it unless a position is given; =cam fit=all|id frames it; +b ^a copies a with its children as b_child',
     'values: num 2 -.5; vec 1,2,3 or 2 for all, pos.y=2; color #rgb #rrggbb or name; bool 1 0; ref id or none',
     `types: ${Object.keys(TYPES).join(' ')} (scene: set only)`,
     `every mesh (${MESH_TYPES.join(' ')}) has: ${SHARED.map((k) => `${k}=${formatDefault(specsOf('box')[k] as PropSpec)}`).join(' ')}; help <type> lists the rest`,
@@ -235,6 +238,11 @@ function helpType(type: NodeType): string {
 }
 
 const pct = (f: number): string => (f > 0 && f < 0.005 ? '<1%' : `${Math.round(f * 100)}%`);
+
+/** Everything an agent needs to write for four.js: the summary and every type's own props. */
+export function reference(): string {
+  return [helpText(), ...(Object.keys(TYPES) as NodeType[]).map(helpType)].join('\n');
+}
 
 function runQuery(scene: Scene, q: Query, out: string[], aspect: number, time: number): void {
   const nodes = scene.nodes;
@@ -281,7 +289,9 @@ function runQuery(scene: Scene, q: Query, out: string[], aspect: number, time: n
       }
       const hidden = r.hidden.filter(wanted);
       const offscreen = r.offscreen.filter(wanted);
-      if (hidden.length > 0) out.push(`hidden ${hidden.join(' ')}`);
+      if (hidden.length > 0) {
+        out.push(`hidden ${hidden.map((id) => (r.hiddenBy[id] === undefined ? id : `${id}<${r.hiddenBy[id]}`)).join(' ')}`);
+      }
       if (offscreen.length > 0) out.push(`offscreen ${offscreen.join(' ')}`);
       if (only === undefined) out.push(`bg ${pct(r.background)}`);
       return;
@@ -294,7 +304,8 @@ function runQuery(scene: Scene, q: Query, out: string[], aspect: number, time: n
     }
     case 'bounds': {
       for (const id of q.ids.length > 0 ? q.ids : ['scene']) {
-        const b = bounds(moving(), id === 'scene' ? [] : [id]);
+        // Without ids: everything but planes, as for a camera `fit=all`, so a wide ground does not hide the rest.
+        const b = bounds(moving(), id === 'scene' ? solidIds(nodes) : [id]);
         out.push(b ? `${id} min=${b.min.map(formatNum).join(',')} max=${b.max.map(formatNum).join(',')}` : `${id} empty`);
       }
       return;
@@ -306,7 +317,8 @@ function runQuery(scene: Scene, q: Query, out: string[], aspect: number, time: n
       return;
     }
     case 'help':
-      out.push(q.type === undefined ? helpText() : helpType(q.type));
+      if (q.all) out.push(reference());
+      else out.push(q.type === undefined ? helpText() : helpType(q.type));
       return;
   }
 }
@@ -389,7 +401,7 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
       // `at <seconds> <query>` looks at the animated scene at that moment.
       let at: number | undefined;
       if (tokens[0] === 'at') {
-        const t = Number(tokens[1]);
+        const t = tokens[1] === 'now' ? time : Number(tokens[1]);
         const sub = tokens[2] ?? '';
         if (tokens[1] === undefined || !Number.isFinite(t) || t < 0 || !['bounds', 'pick', 'view'].includes(sub)) {
           tokens = ['at!'];
@@ -405,7 +417,7 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
       isQuery = QUERIES.includes(cmd);
       switch (cmd) {
         case 'at!':
-          errs.push('expected at <seconds> bounds|pick|view ..');
+          errs.push('expected at <seconds|now> bounds|pick|view ..');
           break;
         case 'pick': {
           const m = arg === undefined || args.length > 1 ? null : /^([\d.]+),([\d.]+)$/.exec(arg);
@@ -441,6 +453,7 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
         }
         case 'help':
           if (arg === undefined) queries.push({ line, q: { cmd } });
+          else if (arg === 'all') queries.push({ line, q: { cmd, all: true } });
           else if (isType(arg)) queries.push({ line, q: { cmd, type: arg } });
           else errs.push(`unknown type '${arg}'${hint(arg, Object.keys(TYPES))}`);
           break;
@@ -472,7 +485,7 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
   let after: Nodes | undefined = ops.length === 0 ? scene.nodes : undefined;
   if (ops.length > 0 && (problems.length > 0 || namesIds)) {
     const copy = copyOf(scene.nodes);
-    const r = copy.apply(ops);
+    const r = copy.apply(ops, aspect);
     if (r.ok) after = copy.nodes;
     else {
       for (const e of r.errors) {
@@ -497,11 +510,11 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
   const out: string[] = soft.length > 0 ? [report(soft)] : [];
   let tail: string | undefined;
   if (ops.length > 0) {
-    const r = scene.apply(ops);
+    const r = scene.apply(ops, aspect);
     if (!r.ok) return report([...r.errors.map((e) => ({ line: opLine[e.index] ?? 1, msg: e.msg })), ...soft]);
     tail = `ok r${r.rev}`;
   }
-  for (const { q, at } of queries) if (!failed.has(q)) runQuery(scene, q, out, aspect, at ?? time);
+  for (const { q, at } of queries) if (!failed.has(q)) runQuery(scene, q, out, aspect, at ?? 0);
   if (tail !== undefined) out.push(tail);
   return out.join('\n');
 }

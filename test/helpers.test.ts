@@ -34,7 +34,6 @@ describe('bottom and on', () => {
     const s = scene('+g group; +g/in box; +out box; +l light');
     expect(exec(s, '+x box on=nope')).toBe("err L1 no node 'nope'");
     expect(exec(s, '+x box on=g')).toBe("err L1 on needs a mesh, 'g' is a group");
-    expect(exec(s, '+x box on=in')).toBe("err L1 on needs 'x' and 'in' in the same group");
     expect(exec(s, '+x box bottom=0 on=out')).toBe('err L1 use bottom or on, not both');
     expect(exec(s, '+x box bottom=abc')).toBe("err L1 bad number 'abc' for bottom");
     expect(exec(s, '=l bottom=0')).toBe("err L1 unknown prop 'bottom' on light");
@@ -45,12 +44,13 @@ describe('bottom and on', () => {
 describe('camera fit', () => {
   it('frames everything while keeping the viewing direction', () => {
     const s = scene('+a box pos=10,0,0 size=2; +b box pos=14,0,0 size=2; +cam camera pos=0,0,5 target=0 fov=60; =cam fit=all');
-    // Centre 12,0,0; half diagonal of the 6 x 2 x 2 box is 3.3166; distance 3.3166 / sin(30 deg) * 1.05.
-    expect(exec(s, 'get cam')).toBe('+cam camera pos=12,0,6.96 target=12,0,0 fov=60');
-    const v = exec(s, 'view', { aspect: 1 });
+    // Centre 12,0,0. In a 16:9 frame the widest corner (3 to the side, 1 in front) needs
+    // 1 + 3 / (tan 30 deg * 16/9) = 3.92, times the 8 % margin.
+    expect(exec(s, 'get cam')).toBe('+cam camera pos=12,0,4.24 target=12,0,0 fov=60');
+    const v = exec(s, 'view', { aspect: 16 / 9 });
     expect(v).not.toContain('offscreen');
-    expect(v).toMatch(/^a \d+% x=\.\d+:\.\d+/m);
-    expect(v).toMatch(/^b \d+% x=\.\d+:\.\d+/m);
+    expect(v).toMatch(/^a \d+% x=/m);
+    expect(v).toMatch(/^b \d+% x=/m);
   });
 
   it('frames one node with its children, in the same line as other props', () => {
@@ -61,7 +61,7 @@ describe('camera fit', () => {
 
   it('ignores planes for fit=all unless there is nothing else', () => {
     const s = scene('+floor plane size=200; +a box size=2 bottom=0; +cam camera pos=0,0,5 target=0 fov=60 fit=all');
-    expect(exec(s, 'get cam')).toBe('+cam camera pos=0,1,3.64 target=0,1,0 fov=60');
+    expect(exec(s, 'get cam')).toBe('+cam camera pos=0,1,2.95 target=0,1,0 fov=60');
     const only = scene('+floor plane size=20; +cam camera pos=0,5,0 target=0 fit=all');
     expect(exec(only, 'view', { aspect: 1 })).toMatch(/^floor \d+% x=\.\d+:\.\d+/);
   });
@@ -115,9 +115,106 @@ describe('view with ids', () => {
 describe('help', () => {
   it('says how each shape is oriented', () => {
     const s = new Scene();
-    expect(exec(s, 'help wedge')).toContain('| ramp inside size: floor level at -X, full height at +X');
-    expect(exec(s, 'help prism')).toContain('| gable inside size: full width at the bottom, ridge along Z');
+    expect(exec(s, 'help wedge')).toBe('wedge size=1 rise=+x|-x|+z|-z | ramp inside size, full height on the rise side, floor level opposite');
+    expect(exec(s, 'help prism')).toBe('prism size=1 ridge=z|x | gable inside size: full width at the bottom, ridge on top along that axis');
     expect(exec(s, 'help camera')).toContain('fit=all|id');
     expect(exec(s, 'help')).toContain('bottom=y');
+  });
+});
+
+describe('second round of agent feedback', () => {
+  it('fit fills the frame it is given', () => {
+    // A row of boxes 14 wide and 2 high, seen from the front.
+    const src = '+a box size=2 pos=-6,1,0; +b box size=2 pos=6,1,0; +cam camera pos=0,1,9 target=0,1,0 fit=all';
+    const wide = new Scene();
+    exec(wide, src, { aspect: 16 / 9 });
+    const v = exec(wide, 'view', { aspect: 16 / 9 });
+    const x0 = Number(/^a \d+% x=([\d.]+):/m.exec(v)![1]);
+    const x1 = Number(/^b \d+% x=[\d.]+:([\d.]+)/m.exec(v)![1]);
+    expect(x0).toBeLessThan(0.1);
+    expect(x1).toBeGreaterThan(0.9);
+    expect(v).not.toContain('offscreen');
+    // In a tall frame the same scene needs the camera further back, and still fits.
+    const tall = new Scene();
+    exec(tall, src, { aspect: 0.5 });
+    expect(exec(tall, 'view', { aspect: 0.5 })).not.toContain('offscreen');
+    const z = (s: Scene): number => Number(/pos=[^,]+,[^,]+,([\d.]+)/.exec(exec(s, 'get cam'))![1]);
+    expect(z(tall)).toBeGreaterThan(z(wide) * 2);
+  });
+
+  it('bounds without ids leaves out the ground, like fit=all', () => {
+    const s = scene('+floor plane size=40; +a box bottom=0');
+    expect(exec(s, 'bounds')).toBe('scene min=-.5,0,-.5 max=.5,1,.5');
+    expect(exec(s, 'bounds floor')).toBe('floor min=-20,0,-20 max=20,0,20');
+    expect(exec(scene('+floor plane size=4'), 'bounds')).toBe('scene min=-2,0,-2 max=2,0,2');
+  });
+
+  it('on centres a node on the other one and works across groups', () => {
+    const s = scene('+trunk cylinder r=.15 h=1.2 xz=5,-1 bottom=0; +crown cone r=.9 h=2 on=trunk');
+    expect(exec(s, 'get crown')).toBe('+crown cone pos=5,2.2,-1 r=.9 h=2');
+    // A given position is kept, only the height is taken from the other node.
+    expect(exec(s, '+bird sphere r=.1 xz=5.5,-1 on=crown; get bird')).toBe('+bird sphere pos=5.5,3.3,-1 r=.1\nok r2');
+    // Into a moved and scaled group: the flag ends up on the crown in world space.
+    expect(exec(s, '+g group pos=10,0,0 scale=2; +g/flag box size=.1 on=crown; bounds flag')).toBe(
+      'flag min=4.9,3.2,-1.1 max=5.1,3.4,-.9\nok r3',
+    );
+    expect(exec(s, '=crown on=crown')).toBe("err L1 'crown' cannot rest on itself");
+  });
+
+  it('xz sets a position without a height', () => {
+    const s = scene('+a box xz=3,-2 bottom=0; +g group xz=1,1');
+    expect(exec(s, 'get')).toBe('+a box pos=3,.5,-2\n+g group pos=1,0,1');
+    expect(exec(s, '=a xz=7')).toBe('ok r2');
+    expect(exec(s, 'get a')).toBe('+a box pos=7,.5,7');
+    expect(exec(s, '+l light xz=1,2')).toBe("err L1 unknown prop 'xz' on light");
+  });
+
+  it('turns a wedge with rise and keeps size in the node axes', () => {
+    // 4 long in X or Z, 1 high, 2 wide. The camera looks along -Z; frame at z=0 spans -5..5.
+    const cam = '+cam camera pos=0,0,5 target=0 fov=90';
+    const at = (s: Scene, x: number, y: number): string => exec(s, `pick ${0.5 + x / 10},${0.5 - y / 10}`, { aspect: 1 });
+    const plusX = scene(`${cam}; +w wedge size=4,1,.001`);
+    expect(at(plusX, 1.6, 0.2)).toMatch(/^w /); // high side on the right
+    expect(at(plusX, -1.6, 0.2)).toBe('none');
+    const minusX = scene(`${cam}; +w wedge size=4,1,.001 rise=-x`);
+    expect(at(minusX, -1.6, 0.2)).toMatch(/^w /);
+    expect(at(minusX, 1.6, 0.2)).toBe('none');
+    // Rising toward the camera (+Z): seen from the front it is a full 2 x 1 rectangle,
+    // and its box is still 2 wide in X and 4 long in Z.
+    const plusZ = scene(`${cam}; +w wedge size=2,1,4 rise=+z`);
+    expect(exec(plusZ, 'bounds w')).toBe('w min=-1,-.5,-2 max=1,.5,2');
+    expect(exec(plusZ, 'pick .5,.5', { aspect: 1 })).toBe('w d=3 at=0,0,2');
+    // Rising away from the camera: the front edge is at floor level, so the ray travels up the slope.
+    const minusZ = scene(`${cam}; +w wedge size=2,1,4 rise=-z`);
+    expect(exec(minusZ, 'pick .5,.5', { aspect: 1 })).toBe('w d=5 at=0,0,0');
+  });
+
+  it('turns a prism with ridge', () => {
+    const s = scene('+cam camera pos=0,0,5 target=0 fov=90; +p prism size=4,2,1 ridge=x');
+    // Ridge along X: from the front the gable is a slope, so the top front edge is cut away.
+    expect(exec(s, 'bounds p')).toBe('p min=-2,-1,-.5 max=2,1,.5');
+    expect(exec(s, 'pick .5,.42', { aspect: 1 })).toMatch(/^p d=[\d.]+ at=0,\.[\d]+,\.[\d]+$/);
+    expect(exec(s, 'pick .5,.58', { aspect: 1 })).toMatch(/^p /);
+    expect(exec(s, '=p ridge=y')).toBe("err L1 ridge 'y' not recognized; use z|x");
+  });
+
+  it('view names what hides a hidden node', () => {
+    const s = scene('+cam camera pos=0,0,5 target=0 fov=90; +wall box size=4,4,.1; +back sphere pos=0,0,-2 r=.5');
+    expect(exec(s, 'view', { aspect: 1 })).toMatch(/\nhidden back<wall\n/);
+    expect(exec(s, 'view back', { aspect: 1 })).toBe('hidden back<wall');
+  });
+
+  it('queries look at second 0 unless asked, so they repeat', () => {
+    const s = scene('+b box; +a anim target=b prop=pos.x to=10 dur=10');
+    expect(exec(s, 'bounds b', { time: 5 })).toBe('b min=-.5,-.5,-.5 max=.5,.5,.5');
+    expect(exec(s, 'at now bounds b', { time: 5 })).toBe('b min=4.5,-.5,-.5 max=5.5,.5,.5');
+    expect(exec(s, 'at 2 bounds b', { time: 5 })).toBe('b min=1.5,-.5,-.5 max=2.5,.5,.5');
+  });
+
+  it('help all is the whole reference in one reply', () => {
+    const all = exec(new Scene(), 'help all').split('\n');
+    expect(all[0]).toContain('+id type');
+    expect(all).toContain('cone r=.5 h=1 | axis Y, tip up, centred on pos');
+    expect(all.filter((l) => /^(box|sphere|cylinder|plane|cone|wedge|prism|group|light|camera|anim|scene) /.test(l)).length).toBe(12);
   });
 });

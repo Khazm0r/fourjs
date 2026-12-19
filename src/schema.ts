@@ -63,12 +63,14 @@ export const TYPES: Record<NodeType, Specs> = Object.freeze({
   wedge: freeze({
     ...transform(),
     ...material(),
-    size: { kind: 'vec3', def: vec(1, 1, 1), ...positive, doc: 'width,height,depth; a ramp rising toward +X' },
+    size: { kind: 'vec3', def: vec(1, 1, 1), ...positive, doc: 'width,height,depth' },
+    rise: { kind: 'enum', def: '+x', values: Object.freeze(['+x', '-x', '+z', '-z']), doc: 'the side the ramp is high on' },
   }),
   prism: freeze({
     ...transform(),
     ...material(),
-    size: { kind: 'vec3', def: vec(1, 1, 1), ...positive, doc: 'width,height,depth; a gable with its ridge along Z' },
+    size: { kind: 'vec3', def: vec(1, 1, 1), ...positive, doc: 'width,height,depth' },
+    ridge: { kind: 'enum', def: 'z', values: Object.freeze(['z', 'x']), doc: 'the axis the ridge runs along' },
   }),
   group: freeze(transform()),
   light: freeze({
@@ -113,8 +115,8 @@ export const TYPE_NOTES: Readonly<Record<NodeType, string>> = Object.freeze({
   cylinder: 'axis Y, centred on pos',
   plane: 'flat in XZ at pos, faces +Y, seen from above only',
   cone: 'axis Y, tip up, centred on pos',
-  wedge: 'ramp inside size: floor level at -X, full height at +X',
-  prism: 'gable inside size: full width at the bottom, ridge along Z',
+  wedge: 'ramp inside size, full height on the rise side, floor level opposite',
+  prism: 'gable inside size: full width at the bottom, ridge on top along that axis',
   group: 'moves its children',
   light: 'dir is where a sun shines to; the first sun with shadow=1 casts shadows',
   camera: 'fit=all|id moves it to frame that (all skips planes), keeping its direction',

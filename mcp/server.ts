@@ -21,7 +21,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { Scene } from '../src/scene';
-import { dump, exec } from '../src/lang';
+import { dump, exec, reference } from '../src/lang';
 import { renderImage } from '../src/trace';
 import { animate } from '../src/anim';
 import { encodePng } from './png';
@@ -158,9 +158,9 @@ if (port > 0) {
 
 const description = [
   'Edit and inspect a live 3D scene with terse text commands. Send several lines in one call; a batch is atomic.',
-  'Y up, metres, degrees. Send `help <type>` once to see a type\'s props and defaults.',
+  'Y up, metres, degrees. The full reference follows, so there is no need to send `help`.',
   port > 0 ? `A person can watch at http://127.0.0.1:${port}/` : '',
-  exec(new Scene(), 'help'),
+  reference(),
 ]
   .filter((s) => s !== '')
   .join('\n');
@@ -183,13 +183,13 @@ server.registerTool(
       'Render the scene through its camera as a PNG. Costs image tokens: use `view` and `pick` in `four` when text is enough. Rendered on the CPU with the viewer\'s lighting and shadows.',
     inputSchema: {
       width: z.number().int().min(64).max(1024).optional().describe('Pixels, default 384'),
-      time: z.number().min(0).optional().describe('Second on the animation clock, default now'),
+      time: z.number().min(0).optional().describe('Second of the animation, default 0'),
     },
   },
   async ({ width, time }) => {
     const w = width ?? 384;
     const h = Math.max(1, Math.round(w / aspect));
-    const image = renderImage(animate(scene.nodes, time ?? now()), w, h);
+    const image = renderImage(animate(scene.nodes, time ?? 0), w, h);
     return { content: [{ type: 'image', data: encodePng(w, h, image.data).toString('base64'), mimeType: 'image/png' }] };
   },
 );

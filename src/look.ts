@@ -3,10 +3,10 @@
 // sees (`view`) and gets a few tokens of text back instead of a screenshot.
 
 import type { MeshType, Nodes, SceneNode } from './types';
-import { cross, invert, multiply, normalize, scaling, transformDir, transformPoint } from './math';
+import { cross, invert, multiply, normalize, transformDir, transformPoint } from './math';
 import type { Mat4, Vec3 } from './math';
 import { MESH_TYPES, resolve } from './schema';
-import { isVisible, shapeScale, worldMatrix } from './query';
+import { isVisible, shapeMatrix, worldMatrix } from './query';
 
 export interface Camera {
   eye: Vec3;
@@ -185,7 +185,7 @@ export function targets(nodes: Nodes): Target[] {
   const out: Target[] = [];
   for (const n of nodes.values()) {
     if (!(MESH_TYPES as readonly string[]).includes(n.type) || !isVisible(nodes, n.id)) continue;
-    const inverse = invert(multiply(worldMatrix(nodes, n.id), scaling(shapeScale(n))));
+    const inverse = invert(multiply(worldMatrix(nodes, n.id), shapeMatrix(n)));
     if (inverse) out.push({ id: n.id, type: n.type as MeshType, inverse });
   }
   return out;
@@ -231,13 +231,15 @@ export interface View {
   seen: Seen[];
   /** In the frame but fully behind other nodes. */
   hidden: string[];
+  /** For each hidden node, the node that covers most of it. */
+  hiddenBy: Record<string, string>;
   /** Not in the frame at all (outside it, behind the camera, or facing away). */
   offscreen: string[];
   /** Share of the frame showing the background. */
   background: number;
 }
 
-const GRID_H = 54;
+const GRID_H = 108;
 
 /** Samples the frame with a grid of rays and reports what the camera sees. */
 export function view(nodes: Nodes, aspect: number): View {
@@ -249,17 +251,22 @@ export function view(nodes: Nodes, aspect: number): View {
   const front = list.map(() => 0);
   const any = list.map(() => 0);
   const box = list.map(() => ({ u0: Infinity, v0: Infinity, u1: -Infinity, v1: -Infinity }));
+  /** covered[k].get(j): rays on which node k was hit but node j was the one in front. */
+  const covered = list.map(() => new Map<number, number>());
+  const hits: number[] = [];
   let empty = 0;
   for (let j = 0; j < h; j++) {
     for (let i = 0; i < w; i++) {
       const dir = rayDir(cam, aspect, (i + 0.5) / w, (j + 0.5) / h);
       let best = cam.far;
       let who = -1;
+      hits.length = 0;
       for (let k = 0; k < list.length; k++) {
         const t = list[k] as Target;
         const hit = hitUnit(t.type, local[k] as Vec3, transformDir(t.inverse, dir), cam.near);
         if (hit === Infinity || hit > cam.far) continue;
         any[k] = (any[k] as number) + 1;
+        hits.push(k);
         if (hit < best) {
           best = hit;
           who = k;
@@ -270,6 +277,11 @@ export function view(nodes: Nodes, aspect: number): View {
         continue;
       }
       front[who] = (front[who] as number) + 1;
+      for (const k of hits) {
+        if (k === who) continue;
+        const m = covered[k] as Map<number, number>;
+        m.set(who, (m.get(who) ?? 0) + 1);
+      }
       const b = box[who] as Seen['box'];
       b.u0 = Math.min(b.u0, i / w);
       b.u1 = Math.max(b.u1, (i + 1) / w);
@@ -278,12 +290,23 @@ export function view(nodes: Nodes, aspect: number): View {
     }
   }
   const total = w * h;
-  const out: View = { seen: [], hidden: [], offscreen: [], background: empty / total };
+  const out: View = { seen: [], hidden: [], hiddenBy: {}, offscreen: [], background: empty / total };
   list.forEach((t, k) => {
     const f = front[k] as number;
     const a = any[k] as number;
     if (f > 0) out.seen.push({ id: t.id, cover: f / total, unhidden: f / a, box: box[k] as Seen['box'] });
-    else if (a > 0) out.hidden.push(t.id);
+    else if (a > 0) {
+      out.hidden.push(t.id);
+      let most = -1;
+      let by = -1;
+      for (const [j, n] of covered[k] as Map<number, number>) {
+        if (n > most) {
+          most = n;
+          by = j;
+        }
+      }
+      if (by >= 0) out.hiddenBy[t.id] = (list[by] as Target).id;
+    }
     else out.offscreen.push(t.id);
   });
   out.seen.sort((p, q) => q.cover - p.cover);

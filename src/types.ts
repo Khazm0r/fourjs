@@ -1,7 +1,7 @@
 // Shared types. Every module imports its data shapes from here.
 
 export type MeshType = 'box' | 'sphere' | 'cylinder' | 'plane' | 'cone' | 'wedge' | 'prism';
-export type NodeType = MeshType | 'group' | 'light' | 'camera' | 'scene';
+export type NodeType = MeshType | 'group' | 'light' | 'camera' | 'anim' | 'scene';
 
 /** A stored, normalized property value. Vectors are number arrays, colors are '#rgb' or '#rrggbb'. */
 export type Value = number | boolean | string | readonly number[];
@@ -9,11 +9,11 @@ export type Value = number | boolean | string | readonly number[];
 /** An unvalidated input value, as typed by an agent or passed through the JSON API. */
 export type Raw = string | number | boolean | readonly number[];
 
-export type PropKind = 'num' | 'vec2' | 'vec3' | 'color' | 'bool' | 'enum' | 'ref';
+export type PropKind = 'num' | 'vec2' | 'vec3' | 'color' | 'bool' | 'enum' | 'ref' | 'path';
 
 export interface PropSpec {
   kind: PropKind;
-  /** Default value. `undefined` only for refs, which default to "none". */
+  /** Default value. `undefined` only for refs and paths, which default to "none". */
   def: Value | undefined;
   /** Inclusive bounds for 'num', applied per component for vectors. */
   min?: number;

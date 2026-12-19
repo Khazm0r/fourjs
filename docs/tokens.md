@@ -15,7 +15,8 @@ writes, "out" is the reply it reads back.
 | edit | 30 | 3 | 104 | 1 | 69% |
 | measure | 2 | 25 | 58 | 31 | 70% |
 | read back | 1 | 128 | 164 | 357 | 75% |
-| **Total** | 385 | 165 | 1181 | 392 | **65%** |
+| animate | 44 | 3 | 119 | 1 | 61% |
+| **Total** | 429 | 168 | 1300 | 393 | **65%** |
 
 Jobs:
 - **table**: A table: a top and four legs.
@@ -24,14 +25,15 @@ Jobs:
 - **edit**: Edit the car: paint the body blue, move the car, remove two wheels, make the cabin taller.
 - **measure**: Ask where the car is and how big it is.
 - **read back**: Read the whole scene back to see what is in it.
+- **animate**: Make the car turn in place forever and its cabin bob up and down.
 
 ## One-time cost
 
 An agent that has never seen four.js must first read the language reference
-(`help` plus `help <type>` for all 11 types): **526 tokens**. three.js has no such
-cost because models already know it. Over the six jobs above four.js saves
-1023 tokens, so the reference is paid back within this session.
-Including it, the total is 1076 vs 1573 tokens (32% saved).
+(`help` plus `help <type>` for all 12 types): **604 tokens**. three.js has no such
+cost because models already know it. Over the jobs above four.js saves
+1096 tokens, so the reference is paid back within this session.
+Including it, the total is 1201 vs 1693 tokens (29% saved).
 
 ## What this does and does not show
 
@@ -39,9 +41,9 @@ Including it, the total is 1076 vs 1573 tokens (32% saved).
   models, Claude included, tokenize differently, so absolute numbers will shift.
 - Only the text an agent writes and reads is counted. Reasoning tokens are not,
   and neither is the cost of retries after mistakes.
-- Both sides assume a running host page. Renderer setup, render loop and resize
-  handling are excluded on both sides.
+- Both sides assume a running host page. Renderer setup and resize handling are
+  excluded on both sides. A render loop is counted only in the animation job.
 - The three.js code is written compactly, with shared materials and loops. A
   model writing more verbose code would spend more than shown here.
-- Six small jobs are a sample, not a benchmark suite. four.js has no loops, so
+- A handful of small jobs is a sample, not a benchmark suite. four.js has no loops, so
   scenes with many repeated objects cost it one line each.

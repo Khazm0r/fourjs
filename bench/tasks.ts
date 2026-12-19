@@ -1,7 +1,8 @@
 // The same jobs written twice: as four.js commands and as the three.js code an
 // agent would send to a running page. Both sides assume a live host: four.js has
-// a Scene, three.js has `THREE`, `scene` and `camera` in scope. Renderer setup,
-// render loop and resize handling are left out on both sides.
+// a Scene, three.js has `THREE`, `scene`, `camera` and `renderer` in scope. Renderer
+// setup and resize handling are left out on both sides. A render loop is counted
+// only where the job is about motion, because three.js needs one for that.
 //
 // The three.js code is written compactly on purpose (shared materials, loops,
 // no comments). Padding it would make four.js look better than it is.
@@ -178,5 +179,23 @@ scene.traverse((o) => {
   out.push(e);
 });
 JSON.stringify(out)`,
+  },
+  {
+    name: 'animate',
+    what: 'Make the car turn in place forever and its cabin bob up and down.',
+    fresh: false,
+    kind: 'build',
+    four: `+spin anim target=car prop=rot.y from=30 to=390 dur=4
++bob anim target=cabin prop=pos.y from=1.05 to=1.3 loop=pingpong`,
+    three: `const car = scene.getObjectByName('car');
+const cabin = scene.getObjectByName('cabin');
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const t = clock.getElapsedTime();
+  car.rotation.y = Math.PI / 6 + ((t / 4) % 1) * Math.PI * 2;
+  const p = t % 2;
+  cabin.position.y = 1.05 + 0.25 * (p < 1 ? p : 2 - p);
+  renderer.render(scene, camera);
+});`,
   },
 ];

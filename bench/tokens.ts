@@ -23,7 +23,10 @@ function runThree(code: string, scene: THREE.Scene, camera: THREE.Camera, wantVa
     const cut = code.lastIndexOf('\n') + 1;
     body = code.slice(0, cut) + 'return ' + code.slice(cut);
   }
-  const value: unknown = new Function('THREE', 'scene', 'camera', body)(THREE, scene, camera);
+  // The loop callback is registered but not run: the comparison is about the text, and the
+  // scenes are compared at time 0, where the animation leaves every value as stored.
+  const renderer = { setAnimationLoop: (_: unknown): void => {}, render: (): void => {} };
+  const value: unknown = new Function('THREE', 'scene', 'camera', 'renderer', body)(THREE, scene, camera, renderer);
   return wantValue ? String(value) : '';
 }
 
@@ -111,7 +114,7 @@ const lines: string[] = [
   '',
   `An agent that has never seen four.js must first read the language reference`,
   `(\`help\` plus \`help <type>\` for all ${Object.keys(TYPES).length} types): **${referenceTokens} tokens**. three.js has no such`,
-  `cost because models already know it. Over the six jobs above four.js saves`,
+  `cost because models already know it. Over the jobs above four.js saves`,
   `${threeTotal - fourTotal} tokens, so the reference ${
     referenceTokens <= threeTotal - fourTotal ? 'is paid back within this session' : 'is not yet paid back by this session alone'
   }${
@@ -125,11 +128,11 @@ const lines: string[] = [
   '  models, Claude included, tokenize differently, so absolute numbers will shift.',
   '- Only the text an agent writes and reads is counted. Reasoning tokens are not,',
   '  and neither is the cost of retries after mistakes.',
-  '- Both sides assume a running host page. Renderer setup, render loop and resize',
-  '  handling are excluded on both sides.',
+  '- Both sides assume a running host page. Renderer setup and resize handling are',
+  '  excluded on both sides. A render loop is counted only in the animation job.',
   '- The three.js code is written compactly, with shared materials and loops. A',
   '  model writing more verbose code would spend more than shown here.',
-  '- Six small jobs are a sample, not a benchmark suite. four.js has no loops, so',
+  '- A handful of small jobs is a sample, not a benchmark suite. four.js has no loops, so',
   '  scenes with many repeated objects cost it one line each.',
   '',
 ];

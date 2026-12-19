@@ -33,7 +33,13 @@ function el<T extends HTMLElement>(id: string): T {
 const stage = el<HTMLDivElement>('stage');
 const canvas = el<HTMLCanvasElement>('canvas');
 /** The canvas shape, so `pick` and `view` answer for the image actually shown. */
-const frame = (): { aspect: number } => ({ aspect: canvas.clientHeight > 0 ? canvas.clientWidth / canvas.clientHeight : 16 / 9 });
+/** Seconds on the scene clock. In live mode it follows the server's clock. */
+let clockOffset = performance.now() / 1000;
+const now = (): number => performance.now() / 1000 - clockOffset;
+const frame = (): { aspect: number; time: number } => ({
+  aspect: canvas.clientHeight > 0 ? canvas.clientWidth / canvas.clientHeight : 16 / 9,
+  time: now(),
+});
 const statusLine = el<HTMLDivElement>('status');
 const log = el<HTMLDivElement>('log');
 const form = el<HTMLFormElement>('entry');
@@ -135,12 +141,16 @@ if (live === undefined) {
   run(STARTER);
 } else {
   const events = new EventSource(`${live}/events?aspect=${frame().aspect.toFixed(4)}`);
-  events.onmessage = (e) => mirror(JSON.parse(String(e.data)) as string[]);
+  events.onmessage = (e) => {
+    const msg = JSON.parse(String(e.data)) as { t: number; lines: string[] };
+    clockOffset = performance.now() / 1000 - msg.t;
+    mirror(msg.lines);
+  };
   show('live', `mirroring ${live === '' ? location.origin : live}`);
 }
 updateStatus();
 
-Renderer.create(canvas, scene).then(
+Renderer.create(canvas, scene, now).then(
   (r) => {
     renderer = r;
     r.render();

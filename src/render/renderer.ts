@@ -13,6 +13,7 @@ import {
   transformPoint,
 } from '../math';
 import { MESH_TYPES, colorToLinear, resolve } from '../schema';
+import { animate, hasAnimations } from '../anim';
 import { geometryFor } from '../geometry';
 import { isVisible, shapeScale, worldMatrix } from '../query';
 import { MAX_LIGHTS, SHADER } from './shader';
@@ -83,7 +84,8 @@ function parentWorld(nodes: Nodes, props: Record<string, Value>): Mat4 {
 }
 
 export class Renderer {
-  static async create(canvas: HTMLCanvasElement, scene: Scene): Promise<Renderer> {
+  /** `now` is the clock that drives animations, in seconds. Default: time since creation. */
+  static async create(canvas: HTMLCanvasElement, scene: Scene, now?: () => number): Promise<Renderer> {
     const gpu: GPU | undefined = typeof navigator === 'undefined' ? undefined : navigator.gpu;
     if (!gpu) throw new Error('WebGPU not available');
     let adapter: GPUAdapter | null = null;
@@ -102,7 +104,8 @@ export class Renderer {
     }
     const format = gpu.getPreferredCanvasFormat();
     context.configure({ device, format, alphaMode: 'opaque' });
-    return new Renderer(canvas, scene, device, context, format);
+    const start = performance.now();
+    return new Renderer(canvas, scene, device, context, format, now ?? (() => (performance.now() - start) / 1000));
   }
 
   private readonly pipeline: GPURenderPipeline;
@@ -134,6 +137,7 @@ export class Renderer {
     private readonly device: GPUDevice,
     private readonly context: GPUCanvasContext,
     private readonly format: GPUTextureFormat,
+    private readonly now: () => number,
   ) {
     const globalsLayout = device.createBindGroupLayout({
       entries: [
@@ -206,7 +210,10 @@ export class Renderer {
     const depthView = this.depthView;
     if (!colorView || !depthView) return;
 
-    const nodes = this.scene.nodes;
+    const stored = this.scene.nodes;
+    const nodes = animate(stored, this.now());
+    // Keep drawing while something moves.
+    if (hasAnimations(stored)) this.requestFrame();
     const sceneNode = nodes.get('scene');
     const sceneProps = sceneNode ? resolve(sceneNode) : {};
 

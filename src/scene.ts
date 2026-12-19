@@ -109,6 +109,26 @@ function applyProps(
   return errors.length === 0 ? { props } : { props, error: errors.join(' | ') };
 }
 
+/** An anim must name a number its target really has. Returns the problem, if any. */
+function checkAnim(draft: Draft, id: string): string | undefined {
+  const node = draft.get(id);
+  if (!node || node.type !== 'anim') return undefined;
+  const targetId = node.props['target'];
+  const path = node.props['prop'];
+  if (typeof targetId !== 'string' || typeof path !== 'string') return undefined;
+  const target = draft.get(targetId);
+  if (!target) return undefined;
+  const dot = path.indexOf('.');
+  const name = dot < 0 ? path : path.slice(0, dot);
+  const specs = TYPES[target.type];
+  const spec = has(specs, name) ? specs[name] : undefined;
+  if (!spec) return `unknown prop '${name}' on ${target.type}${hint(name, Object.keys(specs))}`;
+  const names = COMPONENTS[spec.kind];
+  if (dot < 0) return spec.kind === 'num' ? undefined : `${name} is not a number${names ? `; use ${name}.${names[0]}` : ''}`;
+  if (!names) return `${name} has no components`;
+  return names.includes(path.slice(dot + 1)) ? undefined : `unknown component '${path.slice(dot + 1)}' of ${name}; use ${names.join(',')}`;
+}
+
 function applyOp(draft: Draft, op: Op): string | undefined {
   switch (op.op) {
     case 'add': {
@@ -131,7 +151,7 @@ function applyOp(draft: Draft, op: Op): string | undefined {
       }
       const res = applyProps(draft, id, type as NodeType, base, op.props ?? {});
       draft.set(id, makeNode(id, type as NodeType, res.props));
-      return res.error;
+      return res.error ?? checkAnim(draft, id);
     }
     case 'set': {
       const node = draft.get(op.id);
@@ -140,7 +160,7 @@ function applyOp(draft: Draft, op: Op): string | undefined {
       const res = applyProps(draft, node.id, node.type, node.props, op.props);
       if (res.error !== undefined) return res.error;
       draft.set(node.id, makeNode(node.id, node.type, res.props));
-      return undefined;
+      return checkAnim(draft, node.id);
     }
     case 'del': {
       const node = draft.get(op.id);

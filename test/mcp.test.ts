@@ -81,7 +81,9 @@ describe('viewer port', () => {
     const next = async (): Promise<string[]> => {
       const { value } = await reader.read();
       const line = new TextDecoder().decode(value).trim();
-      return JSON.parse(line.replace(/^data: /, '')) as string[];
+      const msg = JSON.parse(line.replace(/^data: /, '')) as { t: number; lines: string[] };
+      expect(msg.t).toBeGreaterThanOrEqual(0);
+      return msg.lines;
     };
     expect(await next()).toEqual(['+car group', '+car/body box color=#f00 size=2,.5,1']);
     await call('=body color=blue');

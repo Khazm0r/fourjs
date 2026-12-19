@@ -42,6 +42,13 @@ Per type:
   `parent` ref, `visible` bool = 1
 - `camera`: `pos` vec3 = 4,3,6, `target` vec3 = 0,0,0, `fov` num = 50 (1..179, vertical),
   `near` num = .1 (> 0), `far` num = 1000 (> 0), `parent` ref
+- `anim`: drives one number of another node over time. `target` ref = none, `prop` path = none
+  (a num prop such as `r`, or one component such as `rot.y`), `from` num = 0, `to` num = 1,
+  `dur` num = 1 (> 0, seconds for one pass), `delay` num = 0 (>= 0), `loop` enum
+  repeat|once|pingpong = repeat, `ease` enum linear|in|out|inout = linear.
+  The stored scene never changes: `get`, `ls` and `diff` show it as written. The renderer,
+  `bounds`, `pick`, `view` and snapshots show the scene at the host's clock. Before `delay`
+  has passed the target keeps its stored value. An anim whose target is removed is inert.
 - `scene`: `bg` color = #1a1d23, `ambient` num = .25 (>= 0), `cam` ref to a camera = none
 
 Active camera: `scene.cam`, else the first camera node in insertion order, else a
@@ -85,6 +92,7 @@ Queries (never change the scene):
 - `bounds [id ...]`  world-space box of each id including descendants; whole scene when no id
 - `pick u,v`         the node under a point of the frame; `u`,`v` are 0..1 from the top left
 - `view`             what the active camera sees, sampled with a grid of rays
+- `at <seconds> bounds|pick|view ...`  run that query at a chosen moment instead of now
 - `diff <rev>`       edit lines that turn revision `<rev>` into the current scene
 - `rev`              current revision
 - `help [type]`      grammar summary, or the props of one type with defaults
@@ -230,7 +238,7 @@ collects one `OpError` per failing op (later ops are still checked against the d
 ### `src/lang.ts`
 
 ```ts
-export function exec(scene: Scene, input: string, options?: { aspect?: number }): string;   // implements section 2 exactly
+export function exec(scene: Scene, input: string, options?: { aspect?: number; time?: number }): string;   // implements section 2 exactly
 export function diffNodes(from: Nodes, to: Nodes): string[]; // lines for `diff`
 export function dump(nodes: Nodes, ids?: readonly string[]): string[]; // lines for `get`
 ```
@@ -241,6 +249,13 @@ export function dump(nodes: Nodes, ids?: readonly string[]): string[]; // lines 
 export function activeCamera(nodes: Nodes): Camera;                               // the camera the renderer uses
 export function pick(nodes: Nodes, aspect: number, u: number, v: number): Hit | null;
 export function view(nodes: Nodes, aspect: number): View;
+```
+
+### `src/anim.ts`
+
+```ts
+export function animate(nodes: Nodes, t: number): Nodes;   // the scene at second t; `nodes` itself when nothing is animated
+export function hasAnimations(nodes: Nodes): boolean;
 ```
 
 ### `src/trace.ts`

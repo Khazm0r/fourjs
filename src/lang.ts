@@ -5,13 +5,16 @@ import { Scene } from './scene';
 import { TYPES, formatDefault, formatNum, formatValue, suggest } from './schema';
 import { bounds } from './query';
 import { pick, view } from './look';
+import { animate } from './anim';
 
 export interface ExecOptions {
   /** Width / height of the frame, used by `pick` and `view`. Default 16:9. */
   aspect?: number;
+  /** The host's clock in seconds: the moment `bounds`, `pick` and `view` look at. Default 0. */
+  time?: number;
 }
 
-const COMMANDS = ['ls', 'get', 'bounds', 'pick', 'view', 'diff', 'rev', 'help', 'undo', 'redo'] as const;
+const COMMANDS = ['ls', 'get', 'bounds', 'pick', 'view', 'at', 'diff', 'rev', 'help', 'undo', 'redo'] as const;
 
 type Query =
   | { cmd: 'ls' }
@@ -199,6 +202,7 @@ function helpText(): string {
     'ls | get [id ..] | bounds [id ..] | diff <rev> | rev | help [type]',
     'pick u,v  node under a frame point, 0..1 from top left | view  what the camera sees: id cover% x=from:to y=from:to [vis=%]',
     'undo [n] | redo [n]  only line of a batch',
+    'motion: +spin anim target=id prop=rot.y to=360 dur=4 drives one number over time | at 1.5 view|pick|bounds  looks at that second',
     'lines split on newline or ; a batch is atomic: ok r<rev> or err L<n> msg per problem',
     'values: num 2 -.5; vec 1,2,3 or 2 for all, pos.y=2; color #rgb #rrggbb or name; bool 1 0; ref id or none',
     `types: ${Object.keys(TYPES).join(' ')} (scene: set only)`,
@@ -221,8 +225,10 @@ function helpType(type: NodeType): string {
 
 const pct = (f: number): string => (f > 0 && f < 0.005 ? '<1%' : `${Math.round(f * 100)}%`);
 
-function runQuery(scene: Scene, q: Query, out: string[], aspect: number): void {
+function runQuery(scene: Scene, q: Query, out: string[], aspect: number, time: number): void {
   const nodes = scene.nodes;
+  /** The scene as it looks at `time`; `get`, `ls` and `diff` always show the stored one. */
+  const moving = (): Nodes => animate(nodes, time);
   switch (q.cmd) {
     case 'ls': {
       const items: string[] = [];
@@ -238,12 +244,12 @@ function runQuery(scene: Scene, q: Query, out: string[], aspect: number): void {
       out.push(`r${scene.rev}`);
       return;
     case 'pick': {
-      const h = pick(nodes, aspect, q.u, q.v);
+      const h = pick(moving(), aspect, q.u, q.v);
       out.push(h ? `${h.id} d=${formatNum(Math.round(h.dist * 100) / 100)} at=${h.at.map((n) => formatNum(Math.round(n * 100) / 100)).join(',')}` : 'none');
       return;
     }
     case 'view': {
-      const r = view(nodes, aspect);
+      const r = view(moving(), aspect);
       const f = (n: number): string => formatNum(Math.round(n * 100) / 100);
       for (const s of r.seen) {
         const vis = s.unhidden < 0.995 ? ` vis=${pct(s.unhidden)}` : '';
@@ -262,7 +268,7 @@ function runQuery(scene: Scene, q: Query, out: string[], aspect: number): void {
     }
     case 'bounds': {
       for (const id of q.ids.length > 0 ? q.ids : ['scene']) {
-        const b = bounds(nodes, id === 'scene' ? [] : [id]);
+        const b = bounds(moving(), id === 'scene' ? [] : [id]);
         out.push(b ? `${id} min=${b.min.map(formatNum).join(',')} max=${b.max.map(formatNum).join(',')}` : `${id} empty`);
       }
       return;
@@ -282,6 +288,7 @@ function runQuery(scene: Scene, q: Query, out: string[], aspect: number): void {
 /** Runs a batch of statements against the scene and returns the reply text (spec section 2). */
 export function exec(scene: Scene, input: string, options: ExecOptions = {}): string {
   const aspect = options.aspect !== undefined && options.aspect > 0 ? options.aspect : 16 / 9;
+  const time = options.time !== undefined && options.time > 0 ? options.time : 0;
   const stmts = input
     .split(/[\n;]/)
     .map((s) => s.trim())
@@ -291,7 +298,7 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
   const problems: Problem[] = [];
   const ops: Op[] = [];
   const opLine: number[] = [];
-  const queries: { line: number; q: Query }[] = [];
+  const queries: { line: number; q: Query; at?: number }[] = [];
   const history: { line: number; cmd: 'undo' | 'redo'; n: number | undefined }[] = [];
   let lastAdd: string | undefined; // id of the previous `+` line, the source of `+id k=v`
   const failedAdds: string[] = []; // ids whose `+` line did not parse; later lines naming them are not reported
@@ -349,11 +356,27 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
         }
       }
     } else {
-      const tokens = stmt.split(/\s+/);
+      let tokens = stmt.split(/\s+/);
+      // `at <seconds> <query>` looks at the animated scene at that moment.
+      let at: number | undefined;
+      if (tokens[0] === 'at') {
+        const t = Number(tokens[1]);
+        const sub = tokens[2] ?? '';
+        if (tokens[1] === undefined || !Number.isFinite(t) || t < 0 || !['bounds', 'pick', 'view'].includes(sub)) {
+          tokens = ['at!'];
+        } else {
+          at = t;
+          tokens = tokens.slice(2);
+        }
+      }
       const cmd = tokens[0] ?? '';
       const args = tokens.slice(1);
       const arg = args[0];
+      const before = queries.length;
       switch (cmd) {
+        case 'at!':
+          errs.push('expected at <seconds> bounds|pick|view ..');
+          break;
         case 'pick': {
           const m = arg === undefined || args.length > 1 ? null : /^([\d.]+),([\d.]+)$/.exec(arg);
           const u = m ? Number(m[1]) : NaN;
@@ -399,6 +422,8 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
         default:
           errs.push(`unknown command '${cmd}'${hint(cmd, COMMANDS)}`);
       }
+      const last = queries[queries.length - 1];
+      if (at !== undefined && last && queries.length > before) last.at = at;
     }
     for (const msg of errs) problems.push({ line, msg });
   });
@@ -441,7 +466,7 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
     if (!r.ok) return report(r.errors.map((e) => ({ line: opLine[e.index] ?? 1, msg: e.msg })));
     tail = `ok r${r.rev}`;
   }
-  for (const { q } of queries) runQuery(scene, q, out, aspect);
+  for (const { q, at } of queries) runQuery(scene, q, out, aspect, at ?? time);
   if (tail !== undefined) out.push(tail);
   return out.join('\n');
 }

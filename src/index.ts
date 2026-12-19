@@ -25,3 +25,4 @@ export type { Camera, Hit, Seen, View } from './look';
 export type { ExecOptions } from './lang';
 export { renderImage } from './trace';
 export type { Image } from './trace';
+export { animate, hasAnimations } from './anim';

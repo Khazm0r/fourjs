@@ -23,6 +23,7 @@ import { z } from 'zod';
 import { Scene } from '../src/scene';
 import { dump, exec } from '../src/lang';
 import { renderImage } from '../src/trace';
+import { animate } from '../src/anim';
 import { encodePng } from './png';
 
 function flag(name: string): string | undefined {
@@ -43,7 +44,12 @@ if (file !== undefined && existsSync(file)) {
   if (reply.startsWith('err')) console.error(`four.js: ${file} did not load:\n${reply}`);
 }
 
-const state = (): string => JSON.stringify(dump(scene.nodes));
+/** Seconds since the server started: the clock animations run on. */
+const started = Date.now();
+const now = (): number => (Date.now() - started) / 1000;
+
+/** What a viewer needs to mirror the scene and to run its clock in step with ours. */
+const state = (): string => JSON.stringify({ t: now(), lines: dump(scene.nodes) });
 
 const viewers = new Set<ServerResponse>();
 scene.onChange(() => {
@@ -60,7 +66,7 @@ scene.onChange(() => {
 
 function run(commands: string): string {
   try {
-    return exec(scene, commands, { aspect });
+    return exec(scene, commands, { aspect, time: now() });
   } catch (e) {
     return `err ${e instanceof Error ? e.message : String(e)}`;
   }
@@ -175,12 +181,15 @@ server.registerTool(
   {
     description:
       'Render the scene through its camera as a PNG. Costs image tokens: use `view` and `pick` in `four` when text is enough. Rendered on the CPU with the viewer\'s lighting, no shadows.',
-    inputSchema: { width: z.number().int().min(64).max(1024).optional().describe('Pixels, default 384') },
+    inputSchema: {
+      width: z.number().int().min(64).max(1024).optional().describe('Pixels, default 384'),
+      time: z.number().min(0).optional().describe('Second on the animation clock, default now'),
+    },
   },
-  async ({ width }) => {
+  async ({ width, time }) => {
     const w = width ?? 384;
     const h = Math.max(1, Math.round(w / aspect));
-    const image = renderImage(scene.nodes, w, h);
+    const image = renderImage(animate(scene.nodes, time ?? now()), w, h);
     return { content: [{ type: 'image', data: encodePng(w, h, image.data).toString('base64'), mimeType: 'image/png' }] };
   },
 );

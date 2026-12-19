@@ -38,7 +38,7 @@ A batch is a list of lines separated by newlines or `;`.
 | `undo [n]`, `redo [n]` | history; must be the only line of a batch |
 
 Node types: `box`, `sphere`, `cylinder`, `plane`, `cone`, `wedge` (a ramp), `prism`
-(a gable), `group`, `light`, `camera`.
+(a gable), `group`, `light`, `camera`, `anim`.
 The node `scene` always exists and holds `bg`, `ambient` and `cam`.
 
 Values:
@@ -55,6 +55,12 @@ Short forms that save repetition when building:
 - `+car/body box ...` adds `body` as a child of `car`
 - `+w2 ^w1 pos.x=.7` adds a copy of `w1` and changes only what is given
 - `+w3 pos.z=-.5` (no type) copies the previous `+` line of the batch
+
+Motion without a render loop:
+
+- `+spin anim target=car prop=rot.y to=360 dur=4` turns `car` forever
+- `loop=once|pingpong`, `ease=in|out|inout`, `delay=` and `from=` shape it
+- `at 1.5 view` answers for that second of the animation instead of now
 
 Seeing without an image:
 
@@ -167,6 +173,7 @@ Implemented:
 - scene model (flat node map, only non-default props stored)
 - command language with atomic batches and collected errors
 - undo, redo and `diff` between revisions
+- animations as data (`anim` nodes), with queries at a chosen moment
 - MCP server with a live viewer and CPU-rendered snapshots
 - bounds query, `pick` and `view` (ray casting on the CPU, no GPU needed)
 - token comparison against three.js (`npm run bench`)

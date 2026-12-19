@@ -88,6 +88,16 @@ export const TYPES: Record<NodeType, Specs> = Object.freeze({
     far: { kind: 'num', def: 1000, ...positive, doc: 'far plane' },
     parent: { kind: 'ref', def: undefined, doc: 'parent node id' },
   }),
+  anim: freeze({
+    target: { kind: 'ref', def: undefined, doc: 'node to animate' },
+    prop: { kind: 'path', def: undefined, doc: 'number to drive, such as rot.y or r' },
+    from: { kind: 'num', def: 0, doc: 'start value' },
+    to: { kind: 'num', def: 1, doc: 'end value' },
+    dur: { kind: 'num', def: 1, ...positive, doc: 'seconds for one pass' },
+    delay: { kind: 'num', def: 0, min: 0, doc: 'seconds before it starts' },
+    loop: { kind: 'enum', def: 'repeat', values: ['repeat', 'once', 'pingpong'], doc: 'what happens after one pass' },
+    ease: { kind: 'enum', def: 'linear', values: ['linear', 'in', 'out', 'inout'], doc: 'easing' },
+  }),
   scene: freeze({
     bg: { kind: 'color', def: '#1a1d23', doc: 'background color' },
     ambient: { kind: 'num', def: 0.25, min: 0, doc: 'ambient light, >= 0' },
@@ -245,6 +255,9 @@ export function coerce(spec: PropSpec, raw: Raw, key: string): Value {
     case 'ref':
       if (typeof raw === 'string' && raw !== '') return raw;
       throw new Error(`bad id '${show(raw)}' for ${key}`);
+    case 'path':
+      if (typeof raw === 'string' && /^[a-z]+(\.[xyz])?$/.test(raw)) return raw;
+      throw new Error(`bad ${key} '${show(raw)}'; use a prop name such as rot.y or r`);
   }
 }
 

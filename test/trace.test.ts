@@ -80,3 +80,43 @@ describe('encodePng', () => {
     expect(png.subarray(png.length - 8, png.length - 4).toString('ascii')).toBe('IEND');
   });
 });
+
+describe('shadows', () => {
+  // Camera straight above a white floor, sun shining straight down, a small box floating over the centre.
+  const BASE = '+cam camera pos=0,10,0 target=0 fov=60; +floor plane size=40 color=white rough=1; =scene ambient=.2';
+  const ambient = Math.round(255 * Math.pow(0.2, 1 / 2.2));
+  // Floor right of the box: the box covers x -1..1, the frame at the floor spans about -5.8..5.8.
+  const floorAt = (s: Scene): number => pixel(renderImage(s.nodes, 21, 21), 13, 10)[0]!;
+  const litFloor = (s: Scene): number => pixel(renderImage(s.nodes, 21, 21), 18, 10)[0]!;
+
+  it('darkens what a sun cannot reach down to ambient', () => {
+    // The sun leans along +X, so the box at the centre throws its shadow to the right.
+    const s = scene(`${BASE}; +l light dir=1,-1,0; +b box pos=0,2,0 size=2,.2,2`);
+    expect(floorAt(s)).toBe(ambient);
+    expect(litFloor(s)).toBeGreaterThan(ambient + 60);
+  });
+
+  it('can be switched off per light', () => {
+    const s = scene(`${BASE}; +l light dir=1,-1,0 shadow=0; +b box pos=0,2,0 size=2,.2,2`);
+    expect(floorAt(s)).toBe(litFloor(s));
+  });
+
+  it('lets only the first sun cast one', () => {
+    // The first sun shines straight down and puts the shadow under the box, out of sight.
+    // If the second, leaning sun cast one too, the spot to the right would lose its light.
+    const one = scene(`${BASE}; +l light dir=0,-1,0 intensity=.3; +m light dir=1,-1,0 intensity=.3; +b box pos=0,2,0 size=2,.2,2`);
+    expect(Math.abs(floorAt(one) - litFloor(one))).toBeLessThanOrEqual(2);
+  });
+
+  it('gives point lights no shadow', () => {
+    const s = scene(`${BASE}; +l light kind=point pos=-6,6,0 intensity=40; +b box pos=0,2,0 size=2,.2,2`);
+    const img = renderImage(s.nodes, 21, 21);
+    expect(pixel(img, 13, 10)[0]).toBeGreaterThan(ambient + 20);
+  });
+
+  it('does not let a flat floor shadow itself', () => {
+    const s = scene(`${BASE}; +l light dir=1,-3,.5`);
+    const img = renderImage(s.nodes, 21, 21);
+    for (const [x, y] of [[1, 1], [10, 10], [19, 19], [3, 17]] as const) expect(pixel(img, x, y)[0]).toBeGreaterThan(ambient + 60);
+  });
+});

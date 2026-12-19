@@ -30,7 +30,7 @@ describe('TYPES', () => {
     expect(Object.keys(TYPES.plane).slice(-1)).toEqual(['size']);
     expect(Object.keys(TYPES.group)).toEqual(['pos', 'rot', 'scale', 'parent', 'visible']);
     expect(Object.keys(TYPES.light)).toEqual([
-      'kind', 'pos', 'dir', 'color', 'intensity', 'parent', 'visible',
+      'kind', 'pos', 'dir', 'color', 'intensity', 'parent', 'visible', 'shadow',
     ]);
     expect(Object.keys(TYPES.camera)).toEqual(['pos', 'target', 'fov', 'near', 'far', 'parent']);
     expect(Object.keys(TYPES.scene)).toEqual(['bg', 'ambient', 'cam']);
@@ -51,7 +51,7 @@ describe('TYPES', () => {
     expect(defaults('plane')).toContain('size=10');
     expect(defaults('cylinder')).toContain('r=.5 h=1');
     expect(defaults('light')).toBe(
-      'kind=sun pos=0 dir=-1,-2,-1 color=#fff intensity=1 parent=none visible=1',
+      'kind=sun pos=0 dir=-1,-2,-1 color=#fff intensity=1 parent=none visible=1 shadow=1',
     );
     expect(defaults('camera')).toBe('pos=4,3,6 target=0 fov=50 near=.1 far=1000 parent=none');
     expect(defaults('scene')).toBe('bg=#1a1d23 ambient=.25 cam=none');
@@ -448,6 +448,7 @@ describe('resolve', () => {
       color: '#fff',
       intensity: 1,
       visible: true,
+      shadow: true,
     });
     expect(resolve({ id: 'c', type: 'camera', props: { fov: 70 } })).toEqual({
       pos: [4, 3, 6],

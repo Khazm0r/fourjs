@@ -7,6 +7,7 @@ import {
   multiply,
   normalMatrix,
   normalize,
+  ortho,
   perspective,
   scaling,
   transformDir,
@@ -15,19 +16,23 @@ import {
 import { MESH_TYPES, colorToLinear, resolve } from '../schema';
 import { animate, hasAnimations } from '../anim';
 import { geometryFor } from '../geometry';
-import { isVisible, shapeScale, worldMatrix } from '../query';
-import { MAX_LIGHTS, SHADER } from './shader';
+import { bounds, isVisible, shapeScale, worldMatrix } from '../query';
+import { MAX_LIGHTS, SHADER, SHADOW_SHADER } from './shader';
 
 const SAMPLE_COUNT = 4;
 const DEPTH_FORMAT: GPUTextureFormat = 'depth24plus';
 
 // Globals uniform, see the layout comment in shader.ts. Offsets in floats.
-const GLOBALS_FLOATS = 56; // 224 bytes
+const GLOBALS_FLOATS = 72; // 288 bytes
 const G_VIEW_PROJ = 0;
 const G_CAM_POS = 16;
 const G_PARAMS = 20;
 const G_LIGHTS = 24;
 const LIGHT_FLOATS = 8; // 32-byte stride
+const G_SHADOW = 56;
+
+const SHADOW_SIZE = 2048;
+const SHADOW_FORMAT: GPUTextureFormat = 'depth32float';
 
 // Per-object uniform. Offsets in floats within one slot.
 const OBJECT_SIZE = 160; // bytes used by the WGSL struct
@@ -113,6 +118,13 @@ export class Renderer {
   private readonly globalsBuffer: GPUBuffer;
   private readonly globalsGroup: GPUBindGroup;
   private readonly globalsData = new Float32Array(GLOBALS_FLOATS);
+  private readonly shadowPipeline: GPURenderPipeline;
+  private readonly shadowTexture: GPUTexture;
+  private readonly shadowView: GPUTextureView;
+  private readonly shadowBuffer: GPUBuffer;
+  private readonly shadowGroup: GPUBindGroup;
+  /** Whether a sun casts shadows in the frame being drawn. */
+  private shadowOn = false;
   private readonly meshes = new Map<MeshType, MeshBuffers>();
   private readonly meshTypes: ReadonlySet<string> = new Set<string>(MESH_TYPES);
 
@@ -146,7 +158,12 @@ export class Renderer {
           visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
           buffer: { type: 'uniform', minBindingSize: GLOBALS_FLOATS * 4 },
         },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
       ],
+    });
+    const shadowLayout = device.createBindGroupLayout({
+      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform', minBindingSize: 64 } }],
     });
     this.objectLayout = device.createBindGroupLayout({
       entries: [
@@ -184,9 +201,45 @@ export class Renderer {
       size: GLOBALS_FLOATS * 4,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this.shadowTexture = device.createTexture({
+      size: { width: SHADOW_SIZE, height: SHADOW_SIZE },
+      format: SHADOW_FORMAT,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.shadowView = this.shadowTexture.createView();
     this.globalsGroup = device.createBindGroup({
       layout: globalsLayout,
-      entries: [{ binding: 0, resource: { buffer: this.globalsBuffer } }],
+      entries: [
+        { binding: 0, resource: { buffer: this.globalsBuffer } },
+        { binding: 1, resource: this.shadowView },
+        {
+          binding: 2,
+          resource: device.createSampler({ compare: 'less', magFilter: 'linear', minFilter: 'linear' }),
+        },
+      ],
+    });
+
+    // Depth only, seen from the sun. Both faces are drawn so a one-sided plane casts a shadow too.
+    this.shadowPipeline = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [shadowLayout, this.objectLayout] }),
+      vertex: {
+        module: device.createShaderModule({ code: SHADOW_SHADER }),
+        entryPoint: 'vs',
+        buffers: [{ arrayStride: 24, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }],
+      },
+      primitive: { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'none' },
+      depthStencil: {
+        format: SHADOW_FORMAT,
+        depthWriteEnabled: true,
+        depthCompare: 'less',
+        depthBias: 2,
+        depthBiasSlopeScale: 2,
+      },
+    });
+    this.shadowBuffer = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.shadowGroup = device.createBindGroup({
+      layout: shadowLayout,
+      entries: [{ binding: 0, resource: { buffer: this.shadowBuffer } }],
     });
 
     for (const type of MESH_TYPES) this.meshes.set(type, this.createMesh(type));
@@ -230,6 +283,31 @@ export class Renderer {
 
     const bg = hexToSrgb(str(sceneProps['bg'], '#1a1d23'));
     const encoder = device.createCommandEncoder();
+    if (this.shadowOn) {
+      device.queue.writeBuffer(this.shadowBuffer, 0, this.globalsData, G_SHADOW, 16);
+      const shadowPass = encoder.beginRenderPass({
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view: this.shadowView,
+          depthClearValue: 1,
+          depthLoadOp: 'clear',
+          depthStoreOp: 'store',
+        },
+      });
+      shadowPass.setPipeline(this.shadowPipeline);
+      shadowPass.setBindGroup(0, this.shadowGroup);
+      let shadowBound: MeshBuffers | null = null;
+      draws.forEach((draw, i) => {
+        if (draw.mesh !== shadowBound) {
+          shadowBound = draw.mesh;
+          shadowPass.setVertexBuffer(0, draw.mesh.vertex);
+          shadowPass.setIndexBuffer(draw.mesh.index, 'uint16');
+        }
+        shadowPass.setBindGroup(1, objectGroup, [i * OBJECT_STRIDE]);
+        shadowPass.drawIndexed(draw.mesh.indexCount);
+      });
+      shadowPass.end();
+    }
     const pass = encoder.beginRenderPass({
       colorAttachments: [
         {
@@ -280,6 +358,8 @@ export class Renderer {
     this.depthTarget?.destroy();
     this.objectBuffer?.destroy();
     this.globalsBuffer.destroy();
+    this.shadowBuffer.destroy();
+    this.shadowTexture.destroy();
     for (const mesh of this.meshes.values()) {
       mesh.vertex.destroy();
       mesh.index.destroy();
@@ -397,19 +477,43 @@ export class Renderer {
 
     // Lights: the first MAX_LIGHTS visible ones, else one built-in sun.
     let count = 0;
+    // The first sun that asks for it casts shadows.
+    let shadowSlot = -1;
+    let towardsSun: Vec3 = [0, 1, 0];
+    const add = (props: Record<string, Value>, world: Mat4): void => {
+      const towards = this.writeLight(count, props, world);
+      if (towards && shadowSlot < 0 && props['shadow'] === true) {
+        shadowSlot = count;
+        towardsSun = towards;
+      }
+      count++;
+    };
     for (const node of nodes.values()) {
       if (count >= MAX_LIGHTS) break;
       if (node.type !== 'light' || !isVisible(nodes, node.id)) continue;
       const props = resolve(node);
-      this.writeLight(count++, props, parentWorld(nodes, props));
+      add(props, parentWorld(nodes, props));
     }
-    if (count === 0) this.writeLight(count++, resolve(DEFAULT_LIGHT), identity());
+    if (count === 0) add(resolve(DEFAULT_LIGHT), identity());
 
     g[G_PARAMS] = num(sceneProps['ambient'], 0.25);
     g[G_PARAMS + 1] = count;
+
+    // Fit the shadow map to a sphere around everything in the scene.
+    const box = shadowSlot < 0 ? null : bounds(nodes, []);
+    this.shadowOn = box !== null;
+    g[G_PARAMS + 2] = box ? shadowSlot : -1;
+    if (box) {
+      const centre: Vec3 = [(box.min[0] + box.max[0]) / 2, (box.min[1] + box.max[1]) / 2, (box.min[2] + box.max[2]) / 2];
+      const r = Math.max(1e-3, Math.hypot(box.max[0] - box.min[0], box.max[1] - box.min[1], box.max[2] - box.min[2]) / 2);
+      const sunEye: Vec3 = [centre[0] + towardsSun[0] * r, centre[1] + towardsSun[1] * r, centre[2] + towardsSun[2] * r];
+      g.set(multiply(ortho(-r, r, -r, r, 0, 2 * r), lookAt(sunEye, centre)), G_SHADOW);
+      g[G_PARAMS + 3] = (2 * r) / SHADOW_SIZE;
+    }
   }
 
-  private writeLight(slot: number, props: Record<string, Value>, world: Mat4): void {
+  /** Returns the unit vector towards the light for a sun, null for a point light. */
+  private writeLight(slot: number, props: Record<string, Value>, world: Mat4): Vec3 | null {
     const g = this.globalsData;
     const o = G_LIGHTS + slot * LIGHT_FLOATS;
     if (props['kind'] === 'point') {
@@ -430,6 +534,7 @@ export class Renderer {
     g[o + 5] = color[1] * intensity;
     g[o + 6] = color[2] * intensity;
     g[o + 7] = 0;
+    return g[o + 3] === 0 ? [g[o] as number, g[o + 1] as number, g[o + 2] as number] : null;
   }
 
   /** Fills the per-object slots for every visible mesh and returns the draws, grouped by mesh type. */

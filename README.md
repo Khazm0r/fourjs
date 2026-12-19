@@ -162,8 +162,8 @@ Register it with an MCP client, for example:
   command lines.
 - `shot` renders on the CPU with a ray caster that uses the same lighting as the
   WebGPU shader, so it needs no browser and no GPU. On a test scene its picture
-  differed from the WebGPU one by 0.2 of 255 levels on average, with visible
-  differences only along edges. Default width is 384 pixels; a wider picture costs
+  differed from the WebGPU one by 0.3 of 255 levels on average, with visible
+  differences only along object and shadow edges (WebGPU shadow edges are softer). Default width is 384 pixels; a wider picture costs
   an agent more tokens.
 
 ## Status
@@ -178,7 +178,7 @@ Implemented:
 - bounds query, `pick` and `view` (ray casting on the CPU, no GPU needed)
 - token comparison against three.js (`npm run bench`)
 - CPU software renderer with the same lighting as the WebGPU one (`renderImage`)
-- basic lit renderer: not PBR, no shadows, no textures, no model import
+- basic lit renderer with shadows from one sun: not PBR, no textures, no model import
 
 Not yet:
 

@@ -180,7 +180,7 @@ server.registerTool(
   'shot',
   {
     description:
-      'Render the scene through its camera as a PNG. Costs image tokens: use `view` and `pick` in `four` when text is enough. Rendered on the CPU with the viewer\'s lighting, no shadows.',
+      'Render the scene through its camera as a PNG. Costs image tokens: use `view` and `pick` in `four` when text is enough. Rendered on the CPU with the viewer\'s lighting and shadows.',
     inputSchema: {
       width: z.number().int().min(64).max(1024).optional().describe('Pixels, default 384'),
       time: z.number().min(0).optional().describe('Second on the animation clock, default now'),

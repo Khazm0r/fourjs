@@ -79,6 +79,7 @@ export const TYPES: Record<NodeType, Specs> = Object.freeze({
     intensity: { kind: 'num', def: 1, min: 0, doc: 'brightness, >= 0' },
     parent: { kind: 'ref', def: undefined, doc: 'parent node id' },
     visible: { kind: 'bool', def: true, doc: 'light on or off' },
+    shadow: { kind: 'bool', def: true, doc: 'cast shadows (first sun only)' },
   }),
   camera: freeze({
     pos: { kind: 'vec3', def: vec(4, 3, 6), doc: 'eye position' },

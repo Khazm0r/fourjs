@@ -1,14 +1,17 @@
 // WGSL for the forward pass. The byte layouts below are mirrored by the
 // offset constants in renderer.ts; change both together.
 //
-// Globals (group 0, binding 0), 224 bytes, every field is 16-byte aligned:
+// Globals (group 0, binding 0), 288 bytes, every field is 16-byte aligned:
 //     0  viewProj  mat4x4f
 //    64  camPos    vec4f   xyz = camera position in world space
-//    80  params    vec4f   x = ambient, y = light count
+//    80  params    vec4f   x = ambient, y = light count, z = index of the light that casts
+//                            shadows or -1, w = world size of one shadow map texel
 //    96  lights    array<Light, 4>, stride 32
 //          +0  posDir  vec4f  sun: xyz = unit vector towards the light, w = 0
 //                             point: xyz = world position, w = 1
 //         +16  color   vec4f  rgb = linear colour * intensity
+//   224  shadowViewProj  mat4x4f  world to shadow map clip space
+// Binding 1 is the shadow map, binding 2 its comparison sampler.
 //
 // Object (group 1, binding 0, dynamic offset, 256-byte stride), 160 bytes:
 //     0  model     mat4x4f
@@ -29,6 +32,7 @@ struct Globals {
   camPos: vec4f,
   params: vec4f,
   lights: array<Light, ${MAX_LIGHTS}>,
+  shadowViewProj: mat4x4f,
 }
 
 struct Object {
@@ -39,6 +43,8 @@ struct Object {
 }
 
 @group(0) @binding(0) var<uniform> globals: Globals;
+@group(0) @binding(1) var shadowMap: texture_depth_2d;
+@group(0) @binding(2) var shadowSampler: sampler_comparison;
 @group(1) @binding(0) var<uniform> object: Object;
 
 struct VsOut {
@@ -55,6 +61,27 @@ fn vs(@location(0) position: vec3f, @location(1) normal: vec3f) -> VsOut {
   out.worldPos = world.xyz;
   out.normal = (object.normalMat * vec4f(normal, 0.0)).xyz;
   return out;
+}
+
+// 1 where the shadow-casting sun reaches the point, 0 where something is in the way.
+// The lookup point is pushed off the surface along its normal so a surface does not
+// shadow itself; the 3x3 average softens the edge by about one texel.
+fn shadow(worldPos: vec3f, n: vec3f) -> f32 {
+  let p = worldPos + n * (globals.params.w * 2.0);
+  let clip = globals.shadowViewProj * vec4f(p, 1.0);
+  let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || clip.z < 0.0 || clip.z > 1.0) {
+    return 1.0;
+  }
+  let texel = 1.0 / f32(textureDimensions(shadowMap).x);
+  var sum = 0.0;
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      let at = uv + vec2f(f32(x), f32(y)) * texel;
+      sum += textureSampleCompareLevel(shadowMap, shadowSampler, at, clip.z - 0.0005);
+    }
+  }
+  return sum / 9.0;
 }
 
 @fragment
@@ -88,6 +115,9 @@ fn fs(in: VsOut) -> @location(0) vec4f {
       atten = 1.0 / dist2;
     }
     let nDotL = max(dot(n, l), 0.0);
+    if (f32(i) == globals.params.z && nDotL > 0.0) {
+      atten *= shadow(in.worldPos, n);
+    }
     let h = normalize(l + v);
     let nDotH = max(dot(n, h), 0.0);
     let spec = specNorm * pow(nDotH, shininess);
@@ -96,5 +126,23 @@ fn fs(in: VsOut) -> @location(0) vec4f {
 
   let srgb = pow(clamp(color, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));
   return vec4f(srgb, 1.0);
+}
+`;
+
+// Depth-only pass from the shadow-casting sun. Shares the per-object uniform with the main pass.
+export const SHADOW_SHADER = /* wgsl */ `
+struct Object {
+  model: mat4x4f,
+  normalMat: mat4x4f,
+  color: vec4f,
+  material: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> lightViewProj: mat4x4f;
+@group(1) @binding(0) var<uniform> object: Object;
+
+@vertex
+fn vs(@location(0) position: vec3f) -> @builtin(position) vec4f {
+  return lightViewProj * object.model * vec4f(position, 1.0);
 }
 `;

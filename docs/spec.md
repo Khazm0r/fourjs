@@ -39,7 +39,8 @@ Per type:
 - `group`: transform props only
 - `light`: `kind` enum sun|point = sun, `pos` vec3 = 0,0,0 (point), `dir` vec3 = -1,-2,-1
   (direction a sun shines in), `color` color = #fff, `intensity` num = 1 (>= 0),
-  `parent` ref, `visible` bool = 1
+  `parent` ref, `visible` bool = 1, `shadow` bool = 1. The first visible sun with
+  `shadow=1` casts shadows; other suns and point lights do not. The built-in sun does.
 - `camera`: `pos` vec3 = 4,3,6, `target` vec3 = 0,0,0, `fov` num = 50 (1..179, vertical),
   `near` num = .1 (> 0), `far` num = 1000 (> 0), `parent` ref
 - `anim`: drives one number of another node over time. `target` ref = none, `prop` path = none

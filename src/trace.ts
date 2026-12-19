@@ -26,6 +26,8 @@ interface Light {
   /** Point: world position. Sun: unit vector towards the light. */
   v: Vec3;
   color: Vec3;
+  /** Wants to cast shadows. Only the first such sun does, see `lights`. */
+  shadow: boolean;
 }
 
 interface Surface {
@@ -48,13 +50,13 @@ function light(nodes: Nodes, node: SceneNode): Light {
   const color: Vec3 = [c[0] * k, c[1] * k, c[2] * k];
   if (p['kind'] === 'point') {
     const pos = vec(p['pos']);
-    return { point: true, v: world ? transformPoint(world, pos) : pos, color };
+    return { point: true, v: world ? transformPoint(world, pos) : pos, color, shadow: false };
   }
   let dir = vec(p['dir']);
   if (world) dir = transformDir(world, dir);
   let towards = normalize([-dir[0], -dir[1], -dir[2]]);
   if (towards[0] === 0 && towards[1] === 0 && towards[2] === 0) towards = normalize([1, 2, 1]);
-  return { point: false, v: towards, color };
+  return { point: false, v: towards, color, shadow: p['shadow'] === true };
 }
 
 function lights(nodes: Nodes): Light[] {
@@ -65,7 +67,40 @@ function lights(nodes: Nodes): Light[] {
     if (out.length === MAX_LIGHTS) break;
   }
   if (out.length === 0) out.push(light(nodes, DEFAULT_LIGHT));
+  // One shadow caster, as in the WebGPU renderer: the first sun that asks for it.
+  let taken = false;
+  for (const l of out) {
+    l.shadow = l.shadow && !taken;
+    taken ||= l.shadow;
+  }
   return out;
+}
+
+const FAR = 1e4;
+const SHADOW_OFFSET = 1e-3;
+
+/**
+ * Is there anything between `origin` and a light infinitely far away along `dir`?
+ * A solid counts when the ray passes through any part of it, also when `origin` lies
+ * inside it, which is what a shadow map sees. `hitUnit` only reports entries from
+ * outside, so the ray is walked backwards from far away: it enters the solid before
+ * it gets back to `origin` exactly when the solid is in the way.
+ */
+function blocked(surfaces: readonly Surface[], origin: Vec3, dir: Vec3): boolean {
+  for (const s of surfaces) {
+    const o = transformPoint(s.inverse, origin);
+    const d = transformDir(s.inverse, dir);
+    if (s.type === 'plane') {
+      // A plane blocks light from both sides.
+      if (Math.abs(d[1]) < 1e-12) continue;
+      const t = -o[1] / d[1];
+      if (t > 0 && Math.abs(o[0] + t * d[0]) <= 0.5 && Math.abs(o[2] + t * d[2]) <= 0.5) return true;
+      continue;
+    }
+    const far: Vec3 = [o[0] + d[0] * FAR, o[1] + d[1] * FAR, o[2] + d[2] * FAR];
+    if (hitUnit(s.type, far, [-d[0], -d[1], -d[2]], 0) < FAR) return true;
+  }
+  return false;
 }
 
 function hexToSrgb(hex: string): Vec3 {
@@ -205,6 +240,14 @@ export function renderImage(nodes: Nodes, width: number, height: number, samples
             }
             const nDotL = Math.max(normal[0] * l[0] + normal[1] * l[1] + normal[2] * l[2], 0);
             if (nDotL === 0) continue;
+            if (lamp.shadow) {
+              const from: Vec3 = [
+                pos[0] + normal[0] * SHADOW_OFFSET,
+                pos[1] + normal[1] * SHADOW_OFFSET,
+                pos[2] + normal[2] * SHADOW_OFFSET,
+              ];
+              if (blocked(surfaces, from, l)) continue;
+            }
             const h = normalize([l[0] + view[0], l[1] + view[1], l[2] + view[2]]);
             const nDotH = Math.max(normal[0] * h[0] + normal[1] * h[1] + normal[2] * h[2], 0);
             const spec = ((s.shininess + 8) / 8) * Math.pow(nDotH, s.shininess);

@@ -82,6 +82,19 @@ function dot(a: Vec3, b: Vec3): number {
   return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
+/** Orthographic projection for WebGPU clip space (depth 0..1), looking down -Z. */
+export function ortho(left: number, right: number, bottom: number, top: number, near: number, far: number): Mat4 {
+  const m = new Float32Array(16);
+  m[0] = 2 / (right - left);
+  m[5] = 2 / (top - bottom);
+  m[10] = 1 / (near - far);
+  m[12] = -(right + left) / (right - left);
+  m[13] = -(top + bottom) / (top - bottom);
+  m[14] = near / (near - far);
+  m[15] = 1;
+  return m;
+}
+
 /** View matrix with up = +Y. Looking straight down puts -Z at the top of the screen, straight up puts +Z there. */
 export function lookAt(eye: Vec3, target: Vec3): Mat4 {
   let z: Vec3 = [eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]];

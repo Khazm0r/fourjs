@@ -120,7 +120,62 @@ function plane(): Geometry {
   return g.build();
 }
 
-const builders: Record<MeshType, () => Geometry> = { box, sphere, cylinder, plane };
+function cone(): Geometry {
+  const g = new Builder();
+  const n = CYLINDER_SEGMENTS;
+  const at = (j: number): V3 => {
+    const p = (j / n) * Math.PI * 2;
+    return [Math.cos(p), 0, Math.sin(p)];
+  };
+  // The side of a cone with radius 1 and height 1 leans 45 degrees.
+  const slope = Math.SQRT1_2;
+  for (let j = 0; j < n; j++) {
+    const a = at(j);
+    const b = at(j + 1);
+    const m = at(j + 0.5);
+    const tip = g.vertex([0, 0.5, 0], [m[0] * slope, slope, m[2] * slope]);
+    const va = g.vertex([a[0], -0.5, a[2]], [a[0] * slope, slope, a[2] * slope]);
+    const vb = g.vertex([b[0], -0.5, b[2]], [b[0] * slope, slope, b[2] * slope]);
+    g.tri(tip, vb, va);
+  }
+  const down: V3 = [0, -1, 0];
+  const bottom = g.vertex([0, -0.5, 0], down);
+  for (let j = 0; j <= n; j++) {
+    const r = at(j);
+    g.vertex([r[0], -0.5, r[2]], down);
+  }
+  for (let j = 0; j < n; j++) g.tri(bottom, bottom + 1 + j, bottom + 2 + j);
+  return g.build();
+}
+
+/** A triangle in XY (counter-clockwise seen from +Z) extruded from z = -.5 to .5, flat shaded. */
+function extruded(profile: readonly (readonly [number, number])[]): Geometry {
+  const g = new Builder();
+  const front = profile.map(([x, y]) => g.vertex([x, y, 0.5], [0, 0, 1]));
+  g.tri(front[0]!, front[1]!, front[2]!);
+  const back = profile.map(([x, y]) => g.vertex([x, y, -0.5], [0, 0, -1]));
+  g.tri(back[0]!, back[2]!, back[1]!);
+  for (let i = 0; i < profile.length; i++) {
+    const p = profile[i]!;
+    const q = profile[(i + 1) % profile.length]!;
+    const len = Math.hypot(q[0] - p[0], q[1] - p[1]);
+    const normal: V3 = [(q[1] - p[1]) / len, -(q[0] - p[0]) / len, 0];
+    const a = g.vertex([p[0], p[1], 0.5], normal);
+    const b = g.vertex([p[0], p[1], -0.5], normal);
+    const c = g.vertex([q[0], q[1], -0.5], normal);
+    const d = g.vertex([q[0], q[1], 0.5], normal);
+    g.tri(a, b, c);
+    g.tri(a, c, d);
+  }
+  return g.build();
+}
+
+/** A ramp: low at -X, full height at +X. */
+const wedge = (): Geometry => extruded([[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5]]);
+/** A gable: base at the bottom, ridge along Z at the top. */
+const prism = (): Geometry => extruded([[-0.5, -0.5], [0.5, -0.5], [0, 0.5]]);
+
+const builders: Record<MeshType, () => Geometry> = { box, sphere, cylinder, plane, cone, wedge, prism };
 const cache = new Map<MeshType, Geometry>();
 
 /** Cached unit shapes. The returned buffers are shared: do not modify them. */

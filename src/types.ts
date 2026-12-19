@@ -1,6 +1,6 @@
 // Shared types. Every module imports its data shapes from here.
 
-export type MeshType = 'box' | 'sphere' | 'cylinder' | 'plane';
+export type MeshType = 'box' | 'sphere' | 'cylinder' | 'plane' | 'cone' | 'wedge' | 'prism';
 export type NodeType = MeshType | 'group' | 'light' | 'camera' | 'scene';
 
 /** A stored, normalized property value. Vectors are number arrays, colors are '#rgb' or '#rrggbb'. */

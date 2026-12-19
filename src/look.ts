@@ -62,6 +62,26 @@ function rayDir(c: Camera, aspect: number, u: number, v: number): Vec3 {
   return [-c.z[0] + c.x[0] * a + c.y[0] * b, -c.z[1] + c.x[1] * a + c.y[1] * b, -c.z[2] + c.x[2] * a + c.y[2] * b];
 }
 
+/** A convex solid as half-spaces: a point p is inside when n . p <= d for every [nx, ny, nz, d]. */
+type Planes = readonly (readonly [number, number, number, number])[];
+const SLAB: Planes = [[0, 0, 1, 0.5], [0, 0, -1, 0.5], [0, -1, 0, 0.5]];
+const WEDGE: Planes = [...SLAB, [1, 0, 0, 0.5], [-1, 1, 0, 0]];
+const PRISM: Planes = [...SLAB, [1, 0.5, 0, 0.25], [-1, 0.5, 0, 0.25]];
+
+function hitConvex(planes: Planes, o: Vec3, d: Vec3, tMin: number): number {
+  let t0 = -Infinity;
+  let t1 = Infinity;
+  for (const [nx, ny, nz, lim] of planes) {
+    const denom = nx * d[0] + ny * d[1] + nz * d[2];
+    const dist = lim - (nx * o[0] + ny * o[1] + nz * o[2]);
+    if (Math.abs(denom) < 1e-12) {
+      if (dist < 0) return Infinity;
+    } else if (denom < 0) t0 = Math.max(t0, dist / denom);
+    else t1 = Math.min(t1, dist / denom);
+  }
+  return t0 <= t1 && t0 >= tMin ? t0 : Infinity;
+}
+
 /** Smallest t >= tMin where origin + t * dir enters the unit shape, in the shape's local space. */
 function hitUnit(type: MeshType, o: Vec3, d: Vec3, tMin: number): number {
   switch (type) {
@@ -113,6 +133,38 @@ function hitUnit(type: MeshType, o: Vec3, d: Vec3, tMin: number): number {
       }
       return best;
     }
+    case 'cone': {
+      // Tip at y = .5, base radius 1 at y = -.5: x^2 + z^2 = (.5 - y)^2.
+      let best = Infinity;
+      const k = 0.5 - o[1];
+      const a = d[0] * d[0] + d[2] * d[2] - d[1] * d[1];
+      const b = o[0] * d[0] + o[2] * d[2] + k * d[1];
+      const c = o[0] * o[0] + o[2] * o[2] - k * k;
+      const roots: number[] = [];
+      if (Math.abs(a) < 1e-12) {
+        if (Math.abs(b) > 1e-12) roots.push(-c / (2 * b));
+      } else {
+        const disc = b * b - a * c;
+        if (disc >= 0) {
+          const s = Math.sqrt(disc);
+          roots.push((-b - s) / a, (-b + s) / a);
+        }
+      }
+      for (const t of roots) {
+        if (t >= tMin && t < best && Math.abs(o[1] + t * d[1]) <= 0.5) best = t;
+      }
+      if (d[1] > 1e-12) {
+        const t = (-0.5 - o[1]) / d[1];
+        const px = o[0] + t * d[0];
+        const pz = o[2] + t * d[2];
+        if (t >= tMin && t < best && px * px + pz * pz <= 1) best = t;
+      }
+      return best;
+    }
+    case 'wedge':
+      return hitConvex(WEDGE, o, d, tMin);
+    case 'prism':
+      return hitConvex(PRISM, o, d, tMin);
     case 'plane': {
       // Visible from above only.
       if (d[1] >= -1e-12) return Infinity;

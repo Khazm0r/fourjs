@@ -28,10 +28,10 @@ Jobs:
 ## One-time cost
 
 An agent that has never seen four.js must first read the language reference
-(`help` plus `help <type>` for all 8 types): **431 tokens**. three.js has no such
+(`help` plus `help <type>` for all 11 types): **526 tokens**. three.js has no such
 cost because models already know it. Over the six jobs above four.js saves
 1023 tokens, so the reference is paid back within this session.
-Including it, the total is 981 vs 1573 tokens (38% saved).
+Including it, the total is 1076 vs 1573 tokens (32% saved).
 
 ## What this does and does not show
 

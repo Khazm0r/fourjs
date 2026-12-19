@@ -2,7 +2,7 @@
 
 import { compose, identity, multiply, transformPoint } from './math';
 import type { Mat4, Vec3 } from './math';
-import { resolve } from './schema';
+import { resolve, MESH_TYPES } from './schema';
 import type { Bounds, Nodes, SceneNode, Value } from './types';
 
 const ONE: Vec3 = [1, 1, 1];
@@ -19,7 +19,7 @@ function vec3(v: Value | undefined, fallback: Vec3): Vec3 {
 }
 
 function isMesh(node: SceneNode): boolean {
-  return node.type === 'box' || node.type === 'sphere' || node.type === 'cylinder' || node.type === 'plane';
+  return (MESH_TYPES as readonly string[]).includes(node.type);
 }
 
 function parentOf(node: SceneNode): string | undefined {
@@ -32,12 +32,15 @@ export function shapeScale(node: SceneNode): Vec3 {
   const p = resolve(node);
   switch (node.type) {
     case 'box':
+    case 'wedge':
+    case 'prism':
       return vec3(p['size'], ONE);
     case 'sphere': {
       const r = num(p['r'], 0.5);
       return [r, r, r];
     }
-    case 'cylinder': {
+    case 'cylinder':
+    case 'cone': {
       const r = num(p['r'], 0.5);
       return [r, num(p['h'], 1), r];
     }
@@ -103,6 +106,7 @@ function unitHalf(node: SceneNode): Vec3 {
     case 'sphere':
       return [1, 1, 1];
     case 'cylinder':
+    case 'cone':
       return [1, 0.5, 1];
     case 'plane':
       return [0.5, 0, 0.5];

@@ -37,7 +37,8 @@ A batch is a list of lines separated by newlines or `;`.
 | `help [type]` | grammar summary, or the props of one type with defaults |
 | `undo [n]`, `redo [n]` | history; must be the only line of a batch |
 
-Node types: `box`, `sphere`, `cylinder`, `plane`, `group`, `light`, `camera`.
+Node types: `box`, `sphere`, `cylinder`, `plane`, `cone`, `wedge` (a ramp), `prism`
+(a gable), `group`, `light`, `camera`.
 The node `scene` always exists and holds `bg`, `ambient` and `cam`.
 
 Values:

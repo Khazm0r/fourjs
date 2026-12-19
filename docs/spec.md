@@ -15,14 +15,14 @@ The node `scene` (type `scene`) always exists, cannot be added, removed or paren
 
 ### Types and props (`key` kind = default)
 
-Transform props, on box, sphere, cylinder, plane, group:
+Transform props, on box, sphere, cylinder, plane, cone, wedge, prism, group:
 - `pos` vec3 = 0,0,0
 - `rot` vec3 = 0,0,0 (Euler XYZ, degrees)
 - `scale` vec3 = 1,1,1
 - `parent` ref = none (any node type except `scene`)
 - `visible` bool = 1 (hides descendants too)
 
-Material props, on box, sphere, cylinder, plane:
+Material props, on box, sphere, cylinder, plane, cone, wedge, prism:
 - `color` color = #ccc
 - `metal` num = 0, range 0..1
 - `rough` num = .5, range 0..1
@@ -32,6 +32,10 @@ Per type:
 - `sphere`: `r` num = .5 (> 0)
 - `cylinder`: `r` num = .5 (> 0), `h` num = 1 (> 0), axis along Y, centred
 - `plane`: `size` vec2 = 10,10 (each > 0), width (X) and depth (Z), lies in XZ, faces +Y
+- `cone`: `r` num = .5 (> 0) base radius, `h` num = 1 (> 0), axis along Y, tip up, centred
+- `wedge`: `size` vec3 = 1,1,1 (each > 0), a ramp inside that box: floor level at -X, full height at +X
+- `prism`: `size` vec3 = 1,1,1 (each > 0), a gable inside that box: full width at the bottom,
+  ridge along Z at the top
 - `group`: transform props only
 - `light`: `kind` enum sun|point = sun, `pos` vec3 = 0,0,0 (point), `dir` vec3 = -1,-2,-1
   (direction a sun shines in), `color` color = #fff, `intensity` num = 1 (>= 0),
@@ -173,7 +177,7 @@ export function normalize(v: Vec3): Vec3;
 ```ts
 export function geometryFor(type: MeshType): Geometry;   // cached unit shapes, CCW front faces, outward normals
 ```
-Unit shapes: box spans -.5..5 on each axis. Sphere has radius 1. Cylinder has radius 1
+Unit shapes (cone: radius 1, y -.5 to .5; wedge and prism: inside the unit box): box spans -.5..5 on each axis. Sphere has radius 1. Cylinder has radius 1
 and spans y -.5...5, with caps. Plane spans -.5...5 in X and Z at y=0, normal +Y,
 visible from above only. Index count must fit Uint16.
 

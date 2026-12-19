@@ -66,7 +66,7 @@ describe('TYPES', () => {
   });
 
   it('exports the mesh types', () => {
-    expect(MESH_TYPES).toEqual(['box', 'sphere', 'cylinder', 'plane']);
+    expect(MESH_TYPES).toEqual(['box', 'sphere', 'cylinder', 'plane', 'cone', 'wedge', 'prism']);
   });
 });
 

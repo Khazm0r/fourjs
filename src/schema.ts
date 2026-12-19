@@ -54,6 +54,22 @@ export const TYPES: Record<NodeType, Specs> = Object.freeze({
     ...material(),
     size: { kind: 'vec2', def: vec(10, 10), ...positive, doc: 'width (X), depth (Z)' },
   }),
+  cone: freeze({
+    ...transform(),
+    ...material(),
+    r: { kind: 'num', def: 0.5, ...positive, doc: 'base radius' },
+    h: { kind: 'num', def: 1, ...positive, doc: 'height along Y, tip up' },
+  }),
+  wedge: freeze({
+    ...transform(),
+    ...material(),
+    size: { kind: 'vec3', def: vec(1, 1, 1), ...positive, doc: 'width,height,depth; a ramp rising toward +X' },
+  }),
+  prism: freeze({
+    ...transform(),
+    ...material(),
+    size: { kind: 'vec3', def: vec(1, 1, 1), ...positive, doc: 'width,height,depth; a gable with its ridge along Z' },
+  }),
   group: freeze(transform()),
   light: freeze({
     kind: { kind: 'enum', def: 'sun', values: Object.freeze(['sun', 'point']), doc: 'light kind' },
@@ -84,6 +100,9 @@ export const MESH_TYPES: readonly MeshType[] = Object.freeze<MeshType[]>([
   'sphere',
   'cylinder',
   'plane',
+  'cone',
+  'wedge',
+  'prism',
 ]);
 
 /** Every name maps to a hex that collapses to the short `#rgb` form when printed. */

@@ -4,12 +4,20 @@ import type { Nodes, NodeType, Op, PropSpec, Raw, SceneNode } from './types';
 import { Scene } from './scene';
 import { TYPES, formatDefault, formatNum, formatValue, suggest } from './schema';
 import { bounds } from './query';
+import { pick, view } from './look';
 
-const COMMANDS = ['ls', 'get', 'bounds', 'diff', 'rev', 'help', 'undo', 'redo'] as const;
+export interface ExecOptions {
+  /** Width / height of the frame, used by `pick` and `view`. Default 16:9. */
+  aspect?: number;
+}
+
+const COMMANDS = ['ls', 'get', 'bounds', 'pick', 'view', 'diff', 'rev', 'help', 'undo', 'redo'] as const;
 
 type Query =
   | { cmd: 'ls' }
   | { cmd: 'rev' }
+  | { cmd: 'view' }
+  | { cmd: 'pick'; u: number; v: number }
   | { cmd: 'get'; ids: string[] }
   | { cmd: 'bounds'; ids: string[] }
   | { cmd: 'diff'; rev: number; from?: Nodes }
@@ -55,17 +63,18 @@ function ordered(nodes: Nodes, only?: ReadonlySet<string>): SceneNode[] {
 }
 
 /** ` key=value ...` in schema order, or '' when the node has no stored props. */
-function propText(node: SceneNode): string {
+function propText(node: SceneNode, skip?: string): string {
   let s = '';
   for (const key of Object.keys(specsOf(node.type))) {
     const v = node.props[key];
-    if (v !== undefined) s += ` ${key}=${formatValue(v)}`;
+    if (v !== undefined && key !== skip) s += ` ${key}=${formatValue(v)}`;
   }
   return s;
 }
 
 function addLine(node: SceneNode): string {
-  return `+${node.id} ${node.type}${propText(node)}`;
+  const p = parentOf(node);
+  return `+${p === undefined ? '' : p + '/'}${node.id} ${node.type}${propText(node, 'parent')}`;
 }
 
 /** Lines for `get`. Without ids: every node, then `=scene ...` when it has props; [] when nothing differs from a new scene. */
@@ -166,7 +175,7 @@ function splitIds(tokens: readonly string[]): string[] {
 /** A throwaway scene holding the same nodes, for validating a batch without committing it. */
 function copyOf(nodes: Nodes): Scene {
   const copy = new Scene();
-  const ops: Op[] = ordered(nodes).map((n) => ({ op: 'add', id: n.id, type: n.type, props: n.props }));
+  const ops: Op[] = ordered(nodes).map((n): Op => ({ op: 'add', id: n.id, type: n.type, props: n.props }));
   const sc = nodes.get('scene');
   if (sc && Object.keys(sc.props).length > 0) ops.push({ op: 'set', id: 'scene', props: sc.props });
   const r = copy.apply(ops);
@@ -184,10 +193,11 @@ function report(problems: Problem[]): string {
 
 function helpText(): string {
   return [
-    '+id type k=v ..  add',
+    '+id type k=v ..  add; +par/id = child of par; +id ^src k=v copies src; +id k=v copies the previous + line',
     '=id,id2 k=v ..   set',
     '-id,id2          remove, descendants too',
     'ls | get [id ..] | bounds [id ..] | diff <rev> | rev | help [type]',
+    'pick u,v  node under a frame point, 0..1 from top left | view  what the camera sees: id cover% x=from:to y=from:to [vis=%]',
     'undo [n] | redo [n]  only line of a batch',
     'lines split on newline or ; a batch is atomic: ok r<rev> or err L<n> msg per problem',
     'values: num 2 -.5; vec 1,2,3 or 2 for all, pos.y=2; color #rgb #rrggbb or name; bool 1 0; ref id or none',
@@ -209,7 +219,9 @@ function helpType(type: NodeType): string {
   return s;
 }
 
-function runQuery(scene: Scene, q: Query, out: string[]): void {
+const pct = (f: number): string => (f > 0 && f < 0.005 ? '<1%' : `${Math.round(f * 100)}%`);
+
+function runQuery(scene: Scene, q: Query, out: string[], aspect: number): void {
   const nodes = scene.nodes;
   switch (q.cmd) {
     case 'ls': {
@@ -225,6 +237,23 @@ function runQuery(scene: Scene, q: Query, out: string[]): void {
     case 'rev':
       out.push(`r${scene.rev}`);
       return;
+    case 'pick': {
+      const h = pick(nodes, aspect, q.u, q.v);
+      out.push(h ? `${h.id} d=${formatNum(Math.round(h.dist * 100) / 100)} at=${h.at.map((n) => formatNum(Math.round(n * 100) / 100)).join(',')}` : 'none');
+      return;
+    }
+    case 'view': {
+      const r = view(nodes, aspect);
+      const f = (n: number): string => formatNum(Math.round(n * 100) / 100);
+      for (const s of r.seen) {
+        const vis = s.unhidden < 0.995 ? ` vis=${pct(s.unhidden)}` : '';
+        out.push(`${s.id} ${pct(s.cover)} x=${f(s.box.u0)}:${f(s.box.u1)} y=${f(s.box.v0)}:${f(s.box.v1)}${vis}`);
+      }
+      if (r.hidden.length > 0) out.push(`hidden ${r.hidden.join(' ')}`);
+      if (r.offscreen.length > 0) out.push(`offscreen ${r.offscreen.join(' ')}`);
+      out.push(`bg ${pct(r.background)}`);
+      return;
+    }
     case 'get': {
       const lines = dump(nodes, q.ids);
       if (lines.length === 0) out.push('empty');
@@ -251,7 +280,8 @@ function runQuery(scene: Scene, q: Query, out: string[]): void {
 }
 
 /** Runs a batch of statements against the scene and returns the reply text (spec section 2). */
-export function exec(scene: Scene, input: string): string {
+export function exec(scene: Scene, input: string, options: ExecOptions = {}): string {
+  const aspect = options.aspect !== undefined && options.aspect > 0 ? options.aspect : 16 / 9;
   const stmts = input
     .split(/[\n;]/)
     .map((s) => s.trim())
@@ -263,6 +293,7 @@ export function exec(scene: Scene, input: string): string {
   const opLine: number[] = [];
   const queries: { line: number; q: Query }[] = [];
   const history: { line: number; cmd: 'undo' | 'redo'; n: number | undefined }[] = [];
+  let lastAdd: string | undefined; // id of the previous `+` line, the source of `+id k=v`
   const failedAdds: string[] = []; // ids whose `+` line did not parse; later lines naming them are not reported
 
   stmts.forEach((stmt, i) => {
@@ -273,15 +304,29 @@ export function exec(scene: Scene, input: string): string {
       const tokens = stmt.slice(1).trim().split(/\s+/).filter((t) => t !== '');
       const mine: Op[] = [];
       if (sigil === '+') {
-        const id = tokens[0];
-        const type = tokens[1];
-        if (id === undefined || id.includes('=') || type === undefined || type.includes('=')) {
+        // +id type k=v | +id ^src k=v (copy src) | +id k=v (copy the previous + of this batch); id may be parent/id
+        const path = tokens[0];
+        const second = tokens[1];
+        const slash = path === undefined ? -1 : path.lastIndexOf('/');
+        const id = path === undefined ? undefined : path.slice(slash + 1);
+        const parent = path === undefined || slash < 0 ? undefined : path.slice(0, slash);
+        const implicit = second !== undefined && second.includes('=');
+        if (id === undefined || id === '' || id.includes('=') || parent === '' || second === undefined) {
           errs.push('expected +id type');
-          if (id !== undefined && !id.includes('=')) failedAdds.push(id);
+        } else if (second === '^') {
+          errs.push('expected ^id');
+        } else if (implicit && lastAdd === undefined) {
+          errs.push('expected +id type');
         } else {
-          const props = parseProps(tokens.slice(2), errs);
+          const props = parseProps(tokens.slice(implicit ? 1 : 2), errs);
+          const all = parent === undefined ? props : { parent, ...props };
+          if (implicit) mine.push({ op: 'add', id, like: lastAdd as string, props: all });
+          else if (second.startsWith('^')) mine.push({ op: 'add', id, like: second.slice(1), props: all });
+          else mine.push({ op: 'add', id, type: second, props: all });
+        }
+        if (id !== undefined && id !== '' && !id.includes('=')) {
           if (errs.length > 0) failedAdds.push(id);
-          mine.push({ op: 'add', id, type, props });
+          lastAdd = id;
         }
       } else if (sigil === '=') {
         const first = tokens[0];
@@ -309,7 +354,16 @@ export function exec(scene: Scene, input: string): string {
       const args = tokens.slice(1);
       const arg = args[0];
       switch (cmd) {
+        case 'pick': {
+          const m = arg === undefined || args.length > 1 ? null : /^([\d.]+),([\d.]+)$/.exec(arg);
+          const u = m ? Number(m[1]) : NaN;
+          const v = m ? Number(m[2]) : NaN;
+          if (!(u >= 0 && u <= 1 && v >= 0 && v <= 1)) errs.push('expected pick u,v with both in 0..1');
+          else queries.push({ line, q: { cmd, u, v } });
+          break;
+        }
         case 'ls':
+        case 'view':
         case 'rev':
           if (args.length > 0) errs.push(`${cmd} takes no arguments`);
           else queries.push({ line, q: { cmd } });
@@ -387,7 +441,7 @@ export function exec(scene: Scene, input: string): string {
     if (!r.ok) return report(r.errors.map((e) => ({ line: opLine[e.index] ?? 1, msg: e.msg })));
     tail = `ok r${r.rev}`;
   }
-  for (const { q } of queries) runQuery(scene, q, out);
+  for (const { q } of queries) runQuery(scene, q, out, aspect);
   if (tail !== undefined) out.push(tail);
   return out.join('\n');
 }

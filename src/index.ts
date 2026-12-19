@@ -20,3 +20,6 @@ export type {
   Bounds,
   Geometry,
 } from './types';
+export { activeCamera, pick, view } from './look';
+export type { Camera, Hit, Seen, View } from './look';
+export type { ExecOptions } from './lang';

@@ -15,9 +15,9 @@ declare global {
 
 const STARTER = `+floor plane size=14 color=#3a4048 rough=.9
 +tower group pos=-1.6,0,0 rot=0,25,0
-+base box parent=tower pos.y=.5 color=orange
-+mid box parent=tower pos=0,1.25,0 size=.7,.5,.7 color=#e8d9b0
-+top sphere parent=tower pos=0,1.85,0 r=.35 color=red
++tower/base box pos.y=.5 color=orange
++tower/mid box pos=0,1.25,0 size=.7,.5,.7 color=#e8d9b0
++tower/top sphere pos=0,1.85,0 r=.35 color=red
 +pillar cylinder pos=1.4,1,-.6 r=.4 h=2 color=cyan rough=.3
 +ball sphere pos=.3,.45,1.8 r=.45 color=#8fd18b metal=.6 rough=.25
 +sun light dir=-1,-2,-.6 intensity=1.2
@@ -32,6 +32,8 @@ function el<T extends HTMLElement>(id: string): T {
 
 const stage = el<HTMLDivElement>('stage');
 const canvas = el<HTMLCanvasElement>('canvas');
+/** The canvas shape, so `pick` and `view` answer for the image actually shown. */
+const frame = (): { aspect: number } => ({ aspect: canvas.clientHeight > 0 ? canvas.clientWidth / canvas.clientHeight : 16 / 9 });
 const statusLine = el<HTMLDivElement>('status');
 const log = el<HTMLDivElement>('log');
 const form = el<HTMLFormElement>('entry');
@@ -53,7 +55,7 @@ function appendLines(parent: HTMLElement, text: string, kind: 'in' | 'out'): voi
 function run(source: string): string {
   let reply: string;
   try {
-    reply = exec(scene, source);
+    reply = exec(scene, source, frame());
   } catch (e) {
     reply = `err ${e instanceof Error ? e.message : String(e)}`;
   }
@@ -96,7 +98,7 @@ scene.onChange(updateStatus);
 
 window.four = {
   scene,
-  exec: (s: string) => exec(scene, s),
+  exec: (s: string) => exec(scene, s, frame()),
   snapshot: () => {
     if (!renderer) throw new Error('WebGPU not available');
     return renderer.snapshot();

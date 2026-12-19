@@ -112,15 +112,24 @@ function applyProps(
 function applyOp(draft: Draft, op: Op): string | undefined {
   switch (op.op) {
     case 'add': {
-      const { id, type } = op;
+      const { id } = op;
       if (typeof id !== 'string' || !ID_RE.test(id)) return `bad id '${String(id)}'`;
       if (draft.has(id)) return `'${id}' already exists`;
+      let type = op.type;
+      let base: Readonly<Props> = {};
+      if (op.like !== undefined) {
+        const src = draft.get(op.like);
+        if (!src) return noNode(draft, op.like);
+        if (src.type === 'scene') return `cannot copy 'scene'`;
+        type = src.type;
+        base = src.props;
+      }
       if (type === 'scene') return `cannot add a 'scene' node`;
       if (typeof type !== 'string' || !has(TYPES, type)) {
         const known = Object.keys(TYPES).filter((t) => t !== 'scene');
         return `unknown type '${String(type)}'${hint(String(type), known)}`;
       }
-      const res = applyProps(draft, id, type as NodeType, {}, op.props ?? {});
+      const res = applyProps(draft, id, type as NodeType, base, op.props ?? {});
       draft.set(id, makeNode(id, type as NodeType, res.props));
       return res.error;
     }

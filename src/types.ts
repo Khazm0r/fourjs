@@ -41,7 +41,8 @@ export interface SceneNode {
 export type Nodes = ReadonlyMap<string, SceneNode>;
 
 export type Op =
-  | { op: 'add'; id: string; type: string; props?: Readonly<Record<string, Raw>> }
+  /** Give `type`, or `like`: the id of a node whose type and props are copied before `props` apply. */
+  | { op: 'add'; id: string; type?: string; like?: string; props?: Readonly<Record<string, Raw>> }
   | { op: 'set'; id: string; props: Readonly<Record<string, Raw>> }
   | { op: 'del'; id: string };
 

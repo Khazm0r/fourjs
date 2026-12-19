@@ -150,7 +150,7 @@ describe('queries', () => {
 
   it('get prints parents before children and scene last', () => {
     const s = make('+w box;+g group;+l light kind=point', '=w parent=g;=scene bg=black ambient=.5');
-    expect(exec(s, 'get')).toBe('+g group\n+w box parent=g\n+l light kind=point\n=scene bg=#000 ambient=.5');
+    expect(exec(s, 'get')).toBe('+g group\n+g/w box\n+l light kind=point\n=scene bg=#000 ambient=.5');
   });
 
   it('get with ids keeps the given order', () => {
@@ -268,5 +268,44 @@ describe('history', () => {
     expect(exec(s, 'undo x')).toBe("err L1 bad number 'x' for undo");
     expect(s.rev).toBe(1);
     expect(exec(s, 'ls')).toBe('a:box');
+  });
+});
+
+describe('short forms', () => {
+  it('parent/id makes a child and get prints it that way', () => {
+    const s = new Scene();
+    expect(exec(s, '+car group; +car/body box size=2,.5,1; get body; ls')).toBe(
+      '+car/body box size=2,.5,1\ncar:group body:box@car\nok r1',
+    );
+  });
+
+  it('^src copies type and props, then applies overrides', () => {
+    const s = new Scene();
+    exec(s, '+a box pos=1,2,3 size=.1 color=brown');
+    expect(exec(s, '+b ^a pos.x=5 color=#ccc; get b')).toBe('+b box pos=5,2,3 size=.1\nok r2');
+  });
+
+  it('an add without a type copies the previous add of the batch', () => {
+    const s = new Scene();
+    const r = exec(s, '+g group; +g/w1 cylinder pos=-.7,.25,.5 r=.25; +w2 pos.x=.7; +w3 pos.z=-.5; get w2 w3');
+    expect(r).toBe('+g/w2 cylinder pos=.7,.25,.5 r=.25\n+g/w3 cylinder pos=.7,.25,-.5 r=.25\nok r1');
+  });
+
+  it('reports misuse', () => {
+    const s = new Scene();
+    expect(exec(s, '+a pos=1')).toBe('err L1 expected +id type');
+    expect(exec(s, '+a ^nope')).toBe("err L1 no node 'nope'");
+    expect(exec(s, '+a ^scene')).toBe("err L1 cannot copy 'scene'");
+    expect(exec(s, '+a ^')).toBe('err L1 expected ^id');
+    expect(exec(s, '+nope/a box')).toBe("err L1 no node 'nope'");
+    expect(s.rev).toBe(0);
+  });
+
+  it('get output with paths replays into the same scene', () => {
+    const s = new Scene();
+    exec(s, '+g group pos=1,0,0; +g/a box; +a/b sphere r=1');
+    const t = new Scene();
+    exec(t, exec(s, 'get'));
+    expect(exec(t, 'get')).toBe(exec(s, 'get'));
   });
 });

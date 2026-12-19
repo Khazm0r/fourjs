@@ -49,6 +49,21 @@ Values:
 - bools: `1` `0` `true` `false` `on` `off`
 - refs: a node id; `none` clears it
 
+Short forms that save repetition when building:
+
+- `+car/body box ...` adds `body` as a child of `car`
+- `+w2 ^w1 pos.x=.7` adds a copy of `w1` and changes only what is given
+- `+w3 pos.z=-.5` (no type) copies the previous `+` line of the batch
+
+Seeing without an image:
+
+- `pick .5,.5` names the node under a point of the frame: `ball d=7.21 at=.3,.62,1.9`
+- `view` lists what the camera sees: `pillar 3% x=.66:.79 y=.35:.63`, plus nodes that
+  are hidden behind others or outside the frame
+
+Measured token use against equivalent three.js code is in
+[docs/tokens.md](docs/tokens.md); regenerate it with `npm run bench`.
+
 Batches are atomic: if any line fails, nothing changes, and the reply holds one
 `err L<line> <message>` per problem. A batch with at least one edit creates
 exactly one revision. Queries in a batch see the scene after its edits.
@@ -60,7 +75,7 @@ Input:
 ```
 +floor plane size=14 color=#3a4048
 +car group pos=0,.5,0
-+body box parent=car size=2,.6,1 color=red
++car/body box size=2,.6,1 color=red
 +sun light dir=-1,-2,-.6
 ls
 ```
@@ -121,13 +136,13 @@ Implemented:
 - scene model (flat node map, only non-default props stored)
 - command language with atomic batches and collected errors
 - undo, redo and `diff` between revisions
-- bounds query
+- bounds query, `pick` and `view` (ray casting on the CPU, no GPU needed)
+- token comparison against three.js (`npm run bench`)
 - basic lit renderer: not PBR, no shadows, no textures, no model import
 
 Not yet:
 
-- picking / ID buffer
 - headless rendering
 - MCP adapter
-- a measured token comparison against three.js. No token-saving figure is
-  claimed, because none has been measured.
+- a token comparison on a larger task set and with other tokenizers; the current
+  one covers six small jobs

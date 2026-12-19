@@ -69,6 +69,9 @@ Tokens are separated by whitespace. A space after the sigil is optional.
 
 Edits:
 - `+id type [key=value ...]`   add a node
+- `+parent/id type ...`        add a node as a child, same as `parent=parent`
+- `+id ^src [key=value ...]`   add a copy of node `src` (type and props), then apply the given props
+- `+id key=value ...`          no type: copy the previous `+` line of this batch, then apply the props
 - `=id[,id...] key=value ...`  set props on one or more nodes
 - `-id[,id...]`                remove nodes, their descendants too. A removed camera clears `scene.cam`.
 
@@ -76,6 +79,8 @@ Queries (never change the scene):
 - `ls`               one line: `id:type` per node, `id:type@parent` for children. `scene` is not listed.
 - `get [id ...]`     nodes as replayable edit lines; all nodes when no id is given
 - `bounds [id ...]`  world-space box of each id including descendants; whole scene when no id
+- `pick u,v`         the node under a point of the frame; `u`,`v` are 0..1 from the top left
+- `view`             what the active camera sees, sampled with a grid of rays
 - `diff <rev>`       edit lines that turn revision `<rev>` into the current scene
 - `rev`              current revision
 - `help [type]`      grammar summary, or the props of one type with defaults
@@ -105,12 +110,19 @@ Plain text, one item per line, no decoration.
 Query output formats:
 - `ls` -> `floor:plane car:group body:box@car`  (insertion order; `empty` when there are no nodes)
 - `get` -> one line per node `+id type key=value ...`, keys in schema order, parents before
-  their children; then `=scene key=value ...` last, only if `scene` has non-default props.
+  their children, a child printed as `+parent/id type ...` without a `parent` key; then `=scene key=value ...` last, only if `scene` has non-default props.
   `get` on an unchanged new scene prints `empty`.
 - `bounds a` -> `a min=x,y,z max=x,y,z` (always three components, never collapsed).
   A node with no geometry below it prints `a empty`. Without ids the label is `scene`.
 - `diff 3` -> `-id` lines, then `+id ...` lines, then `=id key=value` lines holding only
   changed keys (a key reset to its default prints the default). `same` when nothing differs.
+- `pick .5,.5` -> `ball d=7.21 at=.3,.62,1.9` (distance from the camera, world position of the hit), or `none`.
+- `view` -> one line per node the camera sees, largest first: `id cover% x=from:to y=from:to`,
+  where cover is the share of the frame and x/y the frame box (0..1 from the top left) of the
+  visible part. ` vis=60%` is appended when other nodes hide part of it. Then `hidden a b`
+  (in the frame but fully covered), `offscreen c d` (not in the frame), and `bg 40%`.
+  The frame's aspect ratio comes from the host (`exec(scene, input, { aspect })`), 16:9 by default.
+  Both commands run on the CPU against the exact primitives, so they need no GPU.
 - `rev` -> `r5`
 - `help` -> a grammar summary under 12 lines that lists the types.
   `help box` -> `box pos=0 rot=0 scale=1 parent=none visible=1 color=#ccc metal=0 rough=.5 size=1`
@@ -214,9 +226,17 @@ collects one `OpError` per failing op (later ops are still checked against the d
 ### `src/lang.ts`
 
 ```ts
-export function exec(scene: Scene, input: string): string;   // implements section 2 exactly
+export function exec(scene: Scene, input: string, options?: { aspect?: number }): string;   // implements section 2 exactly
 export function diffNodes(from: Nodes, to: Nodes): string[]; // lines for `diff`
 export function dump(nodes: Nodes, ids?: readonly string[]): string[]; // lines for `get`
+```
+
+### `src/look.ts`
+
+```ts
+export function activeCamera(nodes: Nodes): Camera;                               // the camera the renderer uses
+export function pick(nodes: Nodes, aspect: number, u: number, v: number): Hit | null;
+export function view(nodes: Nodes, aspect: number): View;
 ```
 
 ### `src/render/renderer.ts`

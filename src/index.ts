@@ -1,0 +1,22 @@
+// Public entry point of four.js.
+
+export { Scene } from './scene';
+export { exec, diffNodes, dump } from './lang';
+export { Renderer } from './render/renderer';
+export { shapeScale, worldMatrix, isVisible, bounds, childrenOf } from './query';
+
+export type {
+  MeshType,
+  NodeType,
+  Value,
+  Raw,
+  PropKind,
+  PropSpec,
+  SceneNode,
+  Nodes,
+  Op,
+  OpError,
+  ApplyResult,
+  Bounds,
+  Geometry,
+} from './types';

@@ -1,0 +1,393 @@
+// The four.js command language (spec section 2): parse a batch, apply it atomically, print terse replies.
+
+import type { Nodes, NodeType, Op, PropSpec, Raw, SceneNode } from './types';
+import { Scene } from './scene';
+import { TYPES, formatDefault, formatNum, formatValue, suggest } from './schema';
+import { bounds } from './query';
+
+const COMMANDS = ['ls', 'get', 'bounds', 'diff', 'rev', 'help', 'undo', 'redo'] as const;
+
+type Query =
+  | { cmd: 'ls' }
+  | { cmd: 'rev' }
+  | { cmd: 'get'; ids: string[] }
+  | { cmd: 'bounds'; ids: string[] }
+  | { cmd: 'diff'; rev: number; from?: Nodes }
+  | { cmd: 'help'; type?: NodeType };
+
+interface Problem {
+  line: number;
+  msg: string;
+}
+
+function specsOf(type: NodeType): Readonly<Record<string, PropSpec>> {
+  return TYPES[type] ?? {};
+}
+
+function isType(name: string): name is NodeType {
+  return Object.prototype.hasOwnProperty.call(TYPES, name);
+}
+
+function hint(word: string, candidates: Iterable<string>): string {
+  const s = suggest(word, candidates);
+  return s === undefined ? '' : `; did you mean '${s}'?`;
+}
+
+function parentOf(node: SceneNode): string | undefined {
+  const p = node.props['parent'];
+  return typeof p === 'string' ? p : undefined;
+}
+
+/** Non-scene nodes, parents before their children, otherwise insertion order. */
+function ordered(nodes: Nodes, only?: ReadonlySet<string>): SceneNode[] {
+  const out: SceneNode[] = [];
+  const seen = new Set<string>();
+  const visit = (n: SceneNode): void => {
+    if (seen.has(n.id) || n.type === 'scene') return;
+    seen.add(n.id);
+    const p = parentOf(n);
+    const pn = p === undefined ? undefined : nodes.get(p);
+    if (pn) visit(pn);
+    if (!only || only.has(n.id)) out.push(n);
+  };
+  for (const n of nodes.values()) if (!only || only.has(n.id)) visit(n);
+  return out;
+}
+
+/** ` key=value ...` in schema order, or '' when the node has no stored props. */
+function propText(node: SceneNode): string {
+  let s = '';
+  for (const key of Object.keys(specsOf(node.type))) {
+    const v = node.props[key];
+    if (v !== undefined) s += ` ${key}=${formatValue(v)}`;
+  }
+  return s;
+}
+
+function addLine(node: SceneNode): string {
+  return `+${node.id} ${node.type}${propText(node)}`;
+}
+
+/** Lines for `get`. Without ids: every node, then `=scene ...` when it has props; [] when nothing differs from a new scene. */
+export function dump(nodes: Nodes, ids?: readonly string[]): string[] {
+  const lines: string[] = [];
+  if (ids === undefined || ids.length === 0) {
+    for (const n of ordered(nodes)) lines.push(addLine(n));
+    const sc = nodes.get('scene');
+    const text = sc ? propText(sc) : '';
+    if (text !== '') lines.push(`=scene${text}`);
+    return lines;
+  }
+  for (const id of ids) {
+    const n = nodes.get(id);
+    if (!n) continue;
+    lines.push(n.type === 'scene' ? `=scene${propText(n)}` : addLine(n));
+  }
+  return lines;
+}
+
+/** Lines for `diff`: removals, additions, then changed keys. Replaying them on `from` yields `to`. */
+export function diffNodes(from: Nodes, to: Nodes): string[] {
+  // Nodes that do not survive the removal lines: gone or retyped ones and, since a removal
+  // takes descendants along, everything that was below them in `from`.
+  const dead = new Set<string>();
+  for (const n of from.values()) {
+    if (n.type === 'scene') continue;
+    const t = to.get(n.id);
+    if (!t || t.type !== n.type) dead.add(n.id);
+  }
+  const isDead = (n: SceneNode): boolean => {
+    const trail = new Set<string>();
+    let cur: SceneNode | undefined = n;
+    while (cur && !trail.has(cur.id)) {
+      if (dead.has(cur.id)) return true;
+      trail.add(cur.id);
+      const p = parentOf(cur);
+      cur = p === undefined ? undefined : from.get(p);
+    }
+    return false;
+  };
+  for (const n of from.values()) if (n.type !== 'scene' && isDead(n)) dead.add(n.id);
+
+  const lines: string[] = [];
+  for (const n of from.values()) {
+    if (!dead.has(n.id)) continue;
+    const p = parentOf(n);
+    if (p === undefined || !dead.has(p)) lines.push(`-${n.id}`);
+  }
+
+  const added = new Set<string>();
+  const kept = new Set<string>();
+  for (const n of to.values()) {
+    if (n.type === 'scene') continue;
+    if (!from.has(n.id) || dead.has(n.id)) added.add(n.id);
+    else kept.add(n.id);
+  }
+  for (const n of ordered(to, added)) lines.push(addLine(n));
+
+  // Parents first, so replaying a reparenting never passes through a cycle.
+  const changed = ordered(to, kept);
+  const sc = to.get('scene');
+  if (sc && from.has('scene')) changed.push(sc);
+  for (const n of changed) {
+    const old = from.get(n.id);
+    if (!old) continue;
+    let s = '';
+    for (const [key, spec] of Object.entries(specsOf(n.type))) {
+      const a = old.props[key];
+      const b = n.props[key];
+      const fa = a === undefined ? undefined : formatValue(a);
+      const fb = b === undefined ? undefined : formatValue(b);
+      // A ref to a removed node was cleared by the removal, so it has to be set again.
+      const cleared = spec.kind === 'ref' && typeof a === 'string' && dead.has(a) && b !== undefined;
+      if (fa !== fb || cleared) s += ` ${key}=${fb ?? formatDefault(spec)}`;
+    }
+    if (s !== '') lines.push(`=${n.id}${s}`);
+  }
+  return lines;
+}
+
+function parseProps(tokens: readonly string[], errors: string[]): Record<string, Raw> {
+  const props: Record<string, Raw> = {};
+  for (const t of tokens) {
+    const i = t.indexOf('=');
+    if (i <= 0 || i === t.length - 1) errors.push(`expected key=value, got '${t}'`);
+    else props[t.slice(0, i)] = t.slice(i + 1);
+  }
+  return props;
+}
+
+function splitIds(tokens: readonly string[]): string[] {
+  const ids: string[] = [];
+  for (const t of tokens) for (const id of t.split(',')) if (id !== '' && !ids.includes(id)) ids.push(id);
+  return ids;
+}
+
+/** A throwaway scene holding the same nodes, for validating a batch without committing it. */
+function copyOf(nodes: Nodes): Scene {
+  const copy = new Scene();
+  const ops: Op[] = ordered(nodes).map((n) => ({ op: 'add', id: n.id, type: n.type, props: n.props }));
+  const sc = nodes.get('scene');
+  if (sc && Object.keys(sc.props).length > 0) ops.push({ op: 'set', id: 'scene', props: sc.props });
+  const r = copy.apply(ops);
+  if (!r.ok) throw new Error(`four.js: cannot replay scene: ${r.errors.map((e) => e.msg).join('; ')}`);
+  return copy;
+}
+
+function report(problems: Problem[]): string {
+  return problems
+    .map((p, i) => ({ p, i }))
+    .sort((a, b) => a.p.line - b.p.line || a.i - b.i)
+    .map(({ p }) => `err L${p.line} ${p.msg}`)
+    .join('\n');
+}
+
+function helpText(): string {
+  return [
+    '+id type k=v ..  add',
+    '=id,id2 k=v ..   set',
+    '-id,id2          remove, descendants too',
+    'ls | get [id ..] | bounds [id ..] | diff <rev> | rev | help [type]',
+    'undo [n] | redo [n]  only line of a batch',
+    'lines split on newline or ; a batch is atomic: ok r<rev> or err L<n> msg per problem',
+    'values: num 2 -.5; vec 1,2,3 or 2 for all, pos.y=2; color #rgb #rrggbb or name; bool 1 0; ref id or none',
+    `types: ${Object.keys(TYPES).join(' ')} (scene: set only)`,
+  ].join('\n');
+}
+
+function helpType(type: NodeType): string {
+  let s: string = type;
+  for (const [key, spec] of Object.entries(specsOf(type))) {
+    if (spec.kind === 'enum' && spec.values) {
+      const def = typeof spec.def === 'string' ? spec.def : undefined;
+      const rest = spec.values.filter((v) => v !== def);
+      s += ` ${key}=${(def === undefined ? rest : [def, ...rest]).join('|')}`;
+    } else {
+      s += ` ${key}=${formatDefault(spec)}`;
+    }
+  }
+  return s;
+}
+
+function runQuery(scene: Scene, q: Query, out: string[]): void {
+  const nodes = scene.nodes;
+  switch (q.cmd) {
+    case 'ls': {
+      const items: string[] = [];
+      for (const n of nodes.values()) {
+        if (n.type === 'scene') continue;
+        const p = parentOf(n);
+        items.push(p === undefined ? `${n.id}:${n.type}` : `${n.id}:${n.type}@${p}`);
+      }
+      out.push(items.length > 0 ? items.join(' ') : 'empty');
+      return;
+    }
+    case 'rev':
+      out.push(`r${scene.rev}`);
+      return;
+    case 'get': {
+      const lines = dump(nodes, q.ids);
+      if (lines.length === 0) out.push('empty');
+      else out.push(...lines);
+      return;
+    }
+    case 'bounds': {
+      for (const id of q.ids.length > 0 ? q.ids : ['scene']) {
+        const b = bounds(nodes, id === 'scene' ? [] : [id]);
+        out.push(b ? `${id} min=${b.min.map(formatNum).join(',')} max=${b.max.map(formatNum).join(',')}` : `${id} empty`);
+      }
+      return;
+    }
+    case 'diff': {
+      const lines = diffNodes(q.from ?? nodes, nodes);
+      if (lines.length === 0) out.push('same');
+      else out.push(...lines);
+      return;
+    }
+    case 'help':
+      out.push(q.type === undefined ? helpText() : helpType(q.type));
+      return;
+  }
+}
+
+/** Runs a batch of statements against the scene and returns the reply text (spec section 2). */
+export function exec(scene: Scene, input: string): string {
+  const stmts = input
+    .split(/[\n;]/)
+    .map((s) => s.trim())
+    .filter((s) => s !== '');
+  if (stmts.length === 0) return '';
+
+  const problems: Problem[] = [];
+  const ops: Op[] = [];
+  const opLine: number[] = [];
+  const queries: { line: number; q: Query }[] = [];
+  const history: { line: number; cmd: 'undo' | 'redo'; n: number | undefined }[] = [];
+  const failedAdds: string[] = []; // ids whose `+` line did not parse; later lines naming them are not reported
+
+  stmts.forEach((stmt, i) => {
+    const line = i + 1;
+    const errs: string[] = [];
+    const sigil = stmt.charAt(0);
+    if (sigil === '+' || sigil === '=' || sigil === '-') {
+      const tokens = stmt.slice(1).trim().split(/\s+/).filter((t) => t !== '');
+      const mine: Op[] = [];
+      if (sigil === '+') {
+        const id = tokens[0];
+        const type = tokens[1];
+        if (id === undefined || id.includes('=') || type === undefined || type.includes('=')) {
+          errs.push('expected +id type');
+          if (id !== undefined && !id.includes('=')) failedAdds.push(id);
+        } else {
+          const props = parseProps(tokens.slice(2), errs);
+          if (errs.length > 0) failedAdds.push(id);
+          mine.push({ op: 'add', id, type, props });
+        }
+      } else if (sigil === '=') {
+        const first = tokens[0];
+        const ids = first === undefined || first.includes('=') ? [] : splitIds([first]);
+        if (ids.length === 0) errs.push('expected =id key=value');
+        else if (tokens.length < 2) errs.push(`expected key=value after '${first}'`);
+        else {
+          const props = parseProps(tokens.slice(1), errs);
+          for (const id of ids) mine.push({ op: 'set', id, props });
+        }
+      } else {
+        const ids = splitIds(tokens);
+        if (ids.length === 0) errs.push('expected -id');
+        for (const id of ids) mine.push({ op: 'del', id });
+      }
+      if (errs.length === 0) {
+        for (const op of mine) {
+          ops.push(op);
+          opLine.push(line);
+        }
+      }
+    } else {
+      const tokens = stmt.split(/\s+/);
+      const cmd = tokens[0] ?? '';
+      const args = tokens.slice(1);
+      const arg = args[0];
+      switch (cmd) {
+        case 'ls':
+        case 'rev':
+          if (args.length > 0) errs.push(`${cmd} takes no arguments`);
+          else queries.push({ line, q: { cmd } });
+          break;
+        case 'get':
+        case 'bounds':
+          queries.push({ line, q: { cmd, ids: splitIds(args) } });
+          break;
+        case 'diff': {
+          const m = arg === undefined ? null : /^r?(\d+)$/.exec(arg);
+          if (arg === undefined || args.length > 1) errs.push('expected diff <rev>');
+          else if (!m) errs.push(`no revision ${arg}`);
+          else {
+            const rev = Number(m[1]);
+            const from = scene.at(rev);
+            if (!from) errs.push(`no revision ${rev}`);
+            else queries.push({ line, q: { cmd, rev, from } });
+          }
+          break;
+        }
+        case 'help':
+          if (arg === undefined) queries.push({ line, q: { cmd } });
+          else if (isType(arg)) queries.push({ line, q: { cmd, type: arg } });
+          else errs.push(`unknown type '${arg}'${hint(arg, Object.keys(TYPES))}`);
+          break;
+        case 'undo':
+        case 'redo': {
+          if (stmts.length > 1) errs.push(`${cmd} must be the only line`);
+          else if (arg !== undefined && !/^[1-9]\d*$/.test(arg)) errs.push(`bad number '${arg}' for ${cmd}`);
+          else history.push({ line, cmd, n: arg === undefined ? undefined : Number(arg) });
+          break;
+        }
+        default:
+          errs.push(`unknown command '${cmd}'${hint(cmd, COMMANDS)}`);
+      }
+    }
+    for (const msg of errs) problems.push({ line, msg });
+  });
+
+  const h = history[0];
+  if (h && problems.length === 0) {
+    const r = h.cmd === 'undo' ? scene.undo(h.n) : scene.redo(h.n);
+    return r.ok ? `ok r${r.rev}` : report(r.errors.map((e) => ({ line: 1, msg: e.msg })));
+  }
+
+  // Queries naming ids are checked against the state after the edits, which exists only once
+  // the edits are applied; so are edits next to lines that did not parse. Both run on a copy.
+  const namesIds = queries.some(({ q }) => (q.cmd === 'get' || q.cmd === 'bounds') && q.ids.length > 0);
+  let after: Nodes | undefined = ops.length === 0 ? scene.nodes : undefined;
+  if (ops.length > 0 && (problems.length > 0 || namesIds)) {
+    const copy = copyOf(scene.nodes);
+    const r = copy.apply(ops);
+    if (r.ok) after = copy.nodes;
+    else {
+      for (const e of r.errors) {
+        if (failedAdds.some((id) => e.msg.startsWith(`no node '${id}'`))) continue;
+        problems.push({ line: opLine[e.index] ?? 1, msg: e.msg });
+      }
+    }
+  }
+  if (after && failedAdds.length === 0) {
+    for (const { line, q } of queries) {
+      if (q.cmd !== 'get' && q.cmd !== 'bounds') continue;
+      for (const id of q.ids) {
+        if (!after.has(id)) problems.push({ line, msg: `no node '${id}'${hint(id, after.keys())}` });
+      }
+    }
+  }
+  if (problems.length > 0) return report(problems);
+
+  const out: string[] = [];
+  let tail: string | undefined;
+  if (ops.length > 0) {
+    const r = scene.apply(ops);
+    if (!r.ok) return report(r.errors.map((e) => ({ line: opLine[e.index] ?? 1, msg: e.msg })));
+    tail = `ok r${r.rev}`;
+  }
+  for (const { q } of queries) runQuery(scene, q, out);
+  if (tail !== undefined) out.push(tail);
+  return out.join('\n');
+}

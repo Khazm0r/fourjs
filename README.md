@@ -1,0 +1,133 @@
+# four.js
+
+four.js is a WebGPU 3D engine written in TypeScript and built to be driven by AI
+agents with few tokens. An agent edits and inspects the scene with short text
+commands instead of JSON or code; defaults are never printed, replies carry only
+what was asked, and every error in a batch is reported at once with a suggested fix.
+
+The project is at an early stage. See [Status](#status).
+
+## Run
+
+```
+npm install
+npm run dev      # demo page: canvas plus a command console
+npm test
+```
+
+The demo needs a browser with WebGPU. Without it the console still works, there
+is just no picture.
+
+## Language
+
+Conventions: right-handed, Y up, metres, angles in degrees, Euler order XYZ.
+
+A batch is a list of lines separated by newlines or `;`.
+
+| Line | Meaning |
+| --- | --- |
+| `+id type [key=value ...]` | add a node |
+| `=id[,id...] key=value ...` | set props on one or more nodes |
+| `-id[,id...]` | remove nodes and their descendants |
+| `ls` | all nodes on one line, `id:type` or `id:type@parent` |
+| `get [id ...]` | nodes as replayable edit lines |
+| `bounds [id ...]` | world-space box, descendants included |
+| `diff <rev>` | edit lines that turn revision `<rev>` into the current scene |
+| `rev` | current revision |
+| `help [type]` | grammar summary, or the props of one type with defaults |
+| `undo [n]`, `redo [n]` | history; must be the only line of a batch |
+
+Node types: `box`, `sphere`, `cylinder`, `plane`, `group`, `light`, `camera`.
+The node `scene` always exists and holds `bg`, `ambient` and `cam`.
+
+Values:
+
+- numbers: `2`, `-1.5`, `.5`
+- vectors: `1,2,3`; a single number fills every component (`size=2`); one
+  component can be set alone (`pos.y=2`)
+- colors: `#rgb`, `#rrggbb`, or a name such as `red`, `orange`, `cyan`, `gray`
+- bools: `1` `0` `true` `false` `on` `off`
+- refs: a node id; `none` clears it
+
+Batches are atomic: if any line fails, nothing changes, and the reply holds one
+`err L<line> <message>` per problem. A batch with at least one edit creates
+exactly one revision. Queries in a batch see the scene after its edits.
+
+### Example
+
+Input:
+
+```
++floor plane size=14 color=#3a4048
++car group pos=0,.5,0
++body box parent=car size=2,.6,1 color=red
++sun light dir=-1,-2,-.6
+ls
+```
+
+Reply:
+
+```
+floor:plane car:group body:box@car sun:light
+ok r1
+```
+
+A follow-up batch with two mistakes:
+
+```
+=body colour=blue
++wheel bx
+```
+
+```
+err L1 unknown prop 'colour' on box; did you mean 'color'?
+err L2 unknown type 'bx'; did you mean 'box'?
+```
+
+The scene is still at `r1`.
+
+## Driving it from a browser
+
+The demo page exposes a global for an agent that controls the browser:
+
+```js
+window.four.exec('+ball sphere pos=0,1,0 color=cyan')  // -> "ok r2"
+window.four.exec('get ball')                           // -> "+ball sphere pos=0,1,0 color=#0ff"
+window.four.snapshot()                                 // -> PNG data URL of the current frame
+window.four.scene                                      // the Scene instance
+```
+
+`snapshot()` throws when WebGPU is not available.
+
+## Library use
+
+```ts
+import { Scene, exec, Renderer } from './src/index';
+
+const scene = new Scene();
+const renderer = await Renderer.create(canvas, scene);
+exec(scene, '+box1 box pos=0,.5,0');
+```
+
+## Design
+
+The full design, the scene model and every module contract are in
+[docs/spec.md](docs/spec.md).
+
+## Status
+
+Implemented:
+
+- scene model (flat node map, only non-default props stored)
+- command language with atomic batches and collected errors
+- undo, redo and `diff` between revisions
+- bounds query
+- basic lit renderer: not PBR, no shadows, no textures, no model import
+
+Not yet:
+
+- picking / ID buffer
+- headless rendering
+- MCP adapter
+- a measured token comparison against three.js. No token-saving figure is
+  claimed, because none has been measured.

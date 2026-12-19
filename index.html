@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>four.js</title>
+    <link rel="stylesheet" href="/src/demo/style.css" />
+  </head>
+  <body>
+    <main class="app">
+      <section class="view">
+        <div class="stage" id="stage">
+          <canvas id="canvas"></canvas>
+        </div>
+        <div class="status" id="status">r0 · 0 nodes</div>
+      </section>
+      <aside class="console">
+        <header class="console-head">
+          <span class="title">four.js</span>
+          <span class="hint">type <code>help</code> for the grammar</span>
+        </header>
+        <div class="log" id="log" role="log" aria-live="polite"></div>
+        <form class="entry" id="entry">
+          <textarea
+            id="input"
+            rows="4"
+            spellcheck="false"
+            autocomplete="off"
+            autocapitalize="off"
+            aria-label="Command input"
+            placeholder="+crate box pos=0,.5,0 color=brown"
+          ></textarea>
+          <div class="entry-row">
+            <span class="hint">Ctrl+Enter to run</span>
+            <button type="submit" id="run">Run</button>
+          </div>
+        </form>
+      </aside>
+    </main>
+    <script type="module" src="/src/demo/main.ts"></script>
+  </body>
+</html>

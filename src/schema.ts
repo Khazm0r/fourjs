@@ -1,0 +1,317 @@
+// Prop schema: types, defaults, ranges, value coercion and the canonical text format.
+
+import type { MeshType, NodeType, PropSpec, Raw, SceneNode, Value } from './types';
+
+type Specs = Readonly<Record<string, PropSpec>>;
+
+const vec = (...n: number[]): readonly number[] => Object.freeze(n);
+
+function transform(): Record<string, PropSpec> {
+  return {
+    pos: { kind: 'vec3', def: vec(0, 0, 0), doc: 'position, metres' },
+    rot: { kind: 'vec3', def: vec(0, 0, 0), doc: 'Euler XYZ, degrees' },
+    scale: { kind: 'vec3', def: vec(1, 1, 1), doc: 'scale factor' },
+    parent: { kind: 'ref', def: undefined, doc: 'parent node id' },
+    visible: { kind: 'bool', def: true, doc: 'hides descendants too' },
+  };
+}
+
+function material(): Record<string, PropSpec> {
+  return {
+    color: { kind: 'color', def: '#ccc', doc: 'base color' },
+    metal: { kind: 'num', def: 0, min: 0, max: 1, doc: 'metalness 0..1' },
+    rough: { kind: 'num', def: 0.5, min: 0, max: 1, doc: 'roughness 0..1' },
+  };
+}
+
+function freeze(specs: Record<string, PropSpec>): Specs {
+  for (const spec of Object.values(specs)) Object.freeze(spec);
+  return Object.freeze(specs);
+}
+
+const positive = { min: 0, minExclusive: true } as const;
+
+/** Props per node type. Key order is the schema order used for printing. */
+export const TYPES: Record<NodeType, Specs> = Object.freeze({
+  box: freeze({
+    ...transform(),
+    ...material(),
+    size: { kind: 'vec3', def: vec(1, 1, 1), ...positive, doc: 'width,height,depth' },
+  }),
+  sphere: freeze({
+    ...transform(),
+    ...material(),
+    r: { kind: 'num', def: 0.5, ...positive, doc: 'radius' },
+  }),
+  cylinder: freeze({
+    ...transform(),
+    ...material(),
+    r: { kind: 'num', def: 0.5, ...positive, doc: 'radius' },
+    h: { kind: 'num', def: 1, ...positive, doc: 'height along Y' },
+  }),
+  plane: freeze({
+    ...transform(),
+    ...material(),
+    size: { kind: 'vec2', def: vec(10, 10), ...positive, doc: 'width (X), depth (Z)' },
+  }),
+  group: freeze(transform()),
+  light: freeze({
+    kind: { kind: 'enum', def: 'sun', values: Object.freeze(['sun', 'point']), doc: 'light kind' },
+    pos: { kind: 'vec3', def: vec(0, 0, 0), doc: 'position of a point light' },
+    dir: { kind: 'vec3', def: vec(-1, -2, -1), doc: 'direction a sun shines in' },
+    color: { kind: 'color', def: '#fff', doc: 'light color' },
+    intensity: { kind: 'num', def: 1, min: 0, doc: 'brightness, >= 0' },
+    parent: { kind: 'ref', def: undefined, doc: 'parent node id' },
+    visible: { kind: 'bool', def: true, doc: 'light on or off' },
+  }),
+  camera: freeze({
+    pos: { kind: 'vec3', def: vec(4, 3, 6), doc: 'eye position' },
+    target: { kind: 'vec3', def: vec(0, 0, 0), doc: 'point looked at' },
+    fov: { kind: 'num', def: 50, min: 1, max: 179, doc: 'vertical field of view, degrees' },
+    near: { kind: 'num', def: 0.1, ...positive, doc: 'near plane' },
+    far: { kind: 'num', def: 1000, ...positive, doc: 'far plane' },
+    parent: { kind: 'ref', def: undefined, doc: 'parent node id' },
+  }),
+  scene: freeze({
+    bg: { kind: 'color', def: '#1a1d23', doc: 'background color' },
+    ambient: { kind: 'num', def: 0.25, min: 0, doc: 'ambient light, >= 0' },
+    cam: { kind: 'ref', def: undefined, refType: 'camera', doc: 'active camera id' },
+  }),
+});
+
+export const MESH_TYPES: readonly MeshType[] = Object.freeze<MeshType[]>([
+  'box',
+  'sphere',
+  'cylinder',
+  'plane',
+]);
+
+/** Every name maps to a hex that collapses to the short `#rgb` form when printed. */
+export const COLOR_NAMES: Readonly<Record<string, string>> = Object.freeze({
+  red: '#ff0000',
+  green: '#00aa00',
+  blue: '#0000ff',
+  white: '#ffffff',
+  black: '#000000',
+  gray: '#888888',
+  yellow: '#ffff00',
+  orange: '#ff8800',
+  purple: '#8800cc',
+  cyan: '#00ffff',
+  magenta: '#ff00ff',
+  brown: '#885533',
+  pink: '#ff88bb',
+});
+
+const NUM_RE = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
+const HEX_RE = /^#([0-9a-f]{3}|[0-9a-f]{6})$/;
+
+/** Rounds to the 4 decimals the text format can express, and never yields -0. */
+function round4(n: number): number {
+  const r = Math.round(n * 1e4) / 1e4;
+  return Number.isFinite(r) ? r + 0 : n;
+}
+
+function show(raw: unknown): string {
+  return Array.isArray(raw) ? raw.join(',') : String(raw);
+}
+
+function parseNum(raw: unknown, key: string): number {
+  let n = NaN;
+  if (typeof raw === 'number') n = raw;
+  else if (typeof raw === 'string' && NUM_RE.test(raw.trim())) n = Number(raw.trim());
+  if (!Number.isFinite(n)) throw new Error(`bad number '${show(raw)}' for ${key}`);
+  return round4(n);
+}
+
+function checkRange(spec: PropSpec, n: number, key: string): void {
+  const { min, max } = spec;
+  const below = min !== undefined && (n < min || (spec.minExclusive === true && n === min));
+  const above = max !== undefined && n > max;
+  if (!below && !above) return;
+  if (min !== undefined && max !== undefined) {
+    throw new Error(`${key}=${formatNum(n)} out of range ${formatNum(min)}..${formatNum(max)}`);
+  }
+  if (min !== undefined) {
+    throw new Error(`${key} must be ${spec.minExclusive === true ? '>' : '>='} ${formatNum(min)}`);
+  }
+  throw new Error(`${key} must be <= ${formatNum(max ?? 0)}`);
+}
+
+function coerceVec(spec: PropSpec, raw: Raw, key: string, len: number): readonly number[] {
+  let parts: readonly unknown[];
+  if (typeof raw === 'string') parts = raw.split(',');
+  else if (Array.isArray(raw)) parts = raw as readonly unknown[];
+  else parts = [raw];
+  const nums = parts.map((p) => parseNum(p, key));
+  const first = nums[0];
+  let out: number[];
+  if (nums.length === 1 && first !== undefined) out = new Array<number>(len).fill(first);
+  else if (nums.length === len) out = nums;
+  else throw new Error(`${key} needs ${len} numbers, got ${nums.length}`);
+  for (const n of out) checkRange(spec, n, key);
+  return out;
+}
+
+function shortHex(hex: string): string {
+  if (
+    hex.length === 7 &&
+    hex[1] === hex[2] &&
+    hex[3] === hex[4] &&
+    hex[5] === hex[6]
+  ) {
+    return `#${hex[1]}${hex[3]}${hex[5]}`;
+  }
+  return hex;
+}
+
+function coerceColor(raw: Raw): string {
+  if (typeof raw === 'string') {
+    const s = raw.trim().toLowerCase();
+    const hex = Object.hasOwn(COLOR_NAMES, s) ? COLOR_NAMES[s] : s;
+    if (hex !== undefined && HEX_RE.test(hex)) return shortHex(hex);
+    const hint = s.startsWith('#') ? undefined : suggest(s, Object.keys(COLOR_NAMES));
+    throw new Error(notRecognized('color', raw, hint, 'use #rgb, #rrggbb or a color name'));
+  }
+  throw new Error(notRecognized('color', raw, undefined, 'use #rgb, #rrggbb or a color name'));
+}
+
+function notRecognized(what: string, raw: Raw, hint: string | undefined, fix: string): string {
+  const tail = hint !== undefined ? `did you mean '${hint}'?` : fix;
+  return `${what} '${show(raw)}' not recognized; ${tail}`;
+}
+
+const BOOLS: Readonly<Record<string, boolean>> = {
+  '1': true,
+  true: true,
+  on: true,
+  '0': false,
+  false: false,
+  off: false,
+};
+
+function coerceBool(raw: Raw, key: string): boolean {
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'string' || typeof raw === 'number') {
+    const s = String(raw).trim().toLowerCase();
+    if (Object.hasOwn(BOOLS, s)) return BOOLS[s] === true;
+  }
+  throw new Error(`bad bool '${show(raw)}' for ${key}; use 1 or 0`);
+}
+
+/** Validates and normalizes one raw value. Throws `Error` with an agent-facing message. */
+export function coerce(spec: PropSpec, raw: Raw, key: string): Value {
+  switch (spec.kind) {
+    case 'num': {
+      const n = parseNum(raw, key);
+      checkRange(spec, n, key);
+      return n;
+    }
+    case 'vec2':
+      return coerceVec(spec, raw, key, 2);
+    case 'vec3':
+      return coerceVec(spec, raw, key, 3);
+    case 'color':
+      return coerceColor(raw);
+    case 'bool':
+      return coerceBool(raw, key);
+    case 'enum': {
+      const values = spec.values ?? [];
+      if (typeof raw === 'string' && values.includes(raw)) return raw;
+      const word = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+      if (values.includes(word)) return word;
+      const hint = word === '' ? undefined : suggest(word, values);
+      throw new Error(notRecognized(key, raw, hint, `use ${values.join('|')}`));
+    }
+    case 'ref':
+      if (typeof raw === 'string' && raw !== '') return raw;
+      throw new Error(`bad id '${show(raw)}' for ${key}`);
+  }
+}
+
+/** 4 decimals max, no trailing zeros, no leading zero, never `-0`. */
+export function formatNum(n: number): string {
+  if (!Number.isFinite(n)) return String(n);
+  let s = round4(n).toFixed(4);
+  if (s.includes('e')) return s;
+  s = s.replace(/\.?0+$/, '');
+  if (s.startsWith('0.')) return s.slice(1);
+  if (s.startsWith('-0.')) return `-${s.slice(2)}`;
+  return s === '-0' || s === '' ? '0' : s;
+}
+
+export function formatValue(v: Value): string {
+  if (typeof v === 'number') return formatNum(v);
+  if (typeof v === 'boolean') return v ? '1' : '0';
+  if (typeof v === 'string') {
+    const lower = v.toLowerCase();
+    return HEX_RE.test(lower) ? shortHex(lower) : v;
+  }
+  const parts = v.map(formatNum);
+  const first = parts[0];
+  if (first !== undefined && parts.every((p) => p === first)) return first;
+  return parts.join(',');
+}
+
+/** The default in canonical form, `none` for refs. */
+export function formatDefault(spec: PropSpec): string {
+  return spec.def === undefined ? 'none' : formatValue(spec.def);
+}
+
+export function isDefault(spec: PropSpec, v: Value): boolean {
+  return spec.def !== undefined && formatValue(spec.def) === formatValue(v);
+}
+
+function distance(a: string, b: string, limit: number): number {
+  if (Math.abs(a.length - b.length) > limit) return limit + 1;
+  let prev: number[] = [];
+  for (let j = 0; j <= b.length; j++) prev.push(j);
+  for (let i = 1; i <= a.length; i++) {
+    const row: number[] = [i];
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      row.push(Math.min((prev[j] ?? 0) + 1, (row[j - 1] ?? 0) + 1, (prev[j - 1] ?? 0) + cost));
+    }
+    prev = row;
+  }
+  return prev[b.length] ?? limit + 1;
+}
+
+/** Closest candidate within edit distance 2 (and closer than the word is long). */
+export function suggest(word: string, candidates: Iterable<string>): string | undefined {
+  const w = word.toLowerCase();
+  let best: string | undefined;
+  let bestDist = Math.min(2, w.length - 1) + 1;
+  for (const c of candidates) {
+    const d = distance(w, c.toLowerCase(), 2);
+    if (d < bestDist) {
+      best = c;
+      bestDist = d;
+    }
+  }
+  return best;
+}
+
+/** Defaults of the node's type merged with its props. Refs without a value are absent. */
+export function resolve(node: SceneNode): Record<string, Value> {
+  const out: Record<string, Value> = {};
+  for (const [key, spec] of Object.entries(TYPES[node.type])) {
+    if (spec.def !== undefined) out[key] = spec.def;
+  }
+  for (const [key, value] of Object.entries(node.props)) out[key] = value;
+  return out;
+}
+
+function srgbToLinear(c: number): number {
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+/** sRGB `#rgb` / `#rrggbb` (or a color name) to linear 0..1. Unparseable input is black. */
+export function colorToLinear(hex: string): [number, number, number] {
+  let s = hex.trim().toLowerCase();
+  s = (Object.hasOwn(COLOR_NAMES, s) ? COLOR_NAMES[s] : s) ?? s;
+  if (!HEX_RE.test(s)) return [0, 0, 0];
+  const full = s.length === 4 ? `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}` : s;
+  const ch = (i: number): number => srgbToLinear(parseInt(full.slice(i, i + 2), 16) / 255);
+  return [ch(1), ch(3), ch(5)];
+}

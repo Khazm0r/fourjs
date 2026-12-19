@@ -1,0 +1,272 @@
+import { describe, it, expect } from 'vitest';
+import { Scene } from '../src/scene';
+import { exec, diffNodes, dump } from '../src/lang';
+
+function make(...batches: string[]): Scene {
+  const s = new Scene();
+  for (const b of batches) {
+    const r = exec(s, b);
+    if (r.startsWith('err')) throw new Error(r);
+  }
+  return s;
+}
+
+const sorted = (text: string): string[] => text.split('\n').sort();
+
+describe('edits', () => {
+  it('adds, sets and removes with exact replies', () => {
+    const s = new Scene();
+    expect(exec(s, '+floor plane size=20 color=#888888')).toBe('ok r1');
+    expect(exec(s, '=floor rough=.9')).toBe('ok r2');
+    expect(exec(s, 'get')).toBe('+floor plane color=#888 rough=.9 size=20');
+    expect(exec(s, '-floor')).toBe('ok r3');
+    expect(exec(s, 'get')).toBe('empty');
+  });
+
+  it('accepts a space after the sigil', () => {
+    const s = new Scene();
+    expect(exec(s, '+ a box\n= a color=red\n+ b sphere')).toBe('ok r1');
+    expect(exec(s, 'get')).toBe('+a box color=#f00\n+b sphere');
+    expect(exec(s, '- a')).toBe('ok r2');
+    expect(exec(s, 'ls')).toBe('b:sphere');
+  });
+
+  it('splits on ; and newlines, skips blanks, one revision per batch', () => {
+    const s = new Scene();
+    expect(exec(s, '+a box; +b sphere r=1\n\n ;; ls ')).toBe('a:box b:sphere\nok r1');
+    expect(s.rev).toBe(1);
+  });
+
+  it('sets and removes several ids at once', () => {
+    const s = make('+a box;+b box;+c box;+d box');
+    expect(exec(s, '=a,b color=red metal=1')).toBe('ok r2');
+    expect(exec(s, 'get a b c')).toBe('+a box color=#f00 metal=1\n+b box color=#f00 metal=1\n+c box');
+    expect(exec(s, '-a,b')).toBe('ok r3');
+    expect(exec(s, 'ls')).toBe('c:box d:box');
+    expect(exec(s, '- c d')).toBe('ok r4');
+    expect(exec(s, 'ls')).toBe('empty');
+  });
+
+  it('sets a single component', () => {
+    const s = make('+a box', '=a pos.y=2');
+    expect(exec(s, 'get')).toBe('+a box pos=0,2,0');
+  });
+
+  it('removes descendants', () => {
+    const s = make('+car group;+body box parent=car;+w box parent=body;+x box');
+    expect(exec(s, 'ls')).toBe('car:group body:box@car w:box@body x:box');
+    expect(exec(s, '-car;ls')).toBe('x:box\nok r2');
+  });
+
+  it('returns nothing for an empty batch', () => {
+    const s = new Scene();
+    expect(exec(s, ' \n ; ')).toBe('');
+    expect(s.rev).toBe(0);
+  });
+});
+
+describe('errors', () => {
+  it('reports every problem with its statement number and changes nothing', () => {
+    const s = make('+a box');
+    let fired = 0;
+    s.onChange(() => fired++);
+    const r = exec(s, '+c box size=2\n\n+b bx\n=a colour=red;lst\n=a size\n=a rough=2');
+    expect(r).toBe(
+      [
+        "err L2 unknown type 'bx'; did you mean 'box'?",
+        "err L3 unknown prop 'colour' on box; did you mean 'color'?",
+        "err L4 unknown command 'lst'; did you mean 'ls'?",
+        "err L5 expected key=value, got 'size'",
+        'err L6 rough=2 out of range 0..1',
+      ].join('\n'),
+    );
+    expect(s.rev).toBe(1);
+    expect(fired).toBe(0);
+    expect(exec(s, 'ls')).toBe('a:box');
+  });
+
+  it('maps errors of multi-id statements to their line', () => {
+    const s = make('+aa box');
+    expect(exec(s, '+b box\n=aa,zzzzz color=red\n-qqqqq,aa')).toBe("err L2 no node 'zzzzz'\nerr L3 no node 'qqqqq'");
+    expect(s.rev).toBe(1);
+  });
+
+  it('scene errors alone', () => {
+    const s = make('+car group;+body box parent=car');
+    expect(exec(s, '+car box')).toBe("err L1 'car' already exists");
+    expect(exec(s, '=car parent=body')).toBe('err L1 parent would create a cycle');
+    expect(exec(s, '=scene cam=body')).toBe("err L1 cam must reference a camera, 'body' is a box");
+    expect(exec(s, '-scene')).toBe("err L1 cannot remove 'scene'");
+    expect(exec(s, '+s sphere r=abc')).toBe("err L1 bad number 'abc' for r");
+    expect(exec(s, '+s box size=0')).toBe('err L1 size must be > 0');
+    expect(exec(s, '+s box color=redd')).toBe("err L1 color 'redd' not recognized; did you mean 'red'?");
+    expect(s.rev).toBe(1);
+  });
+
+  it('parse errors', () => {
+    const s = new Scene();
+    expect(exec(s, '+a box size')).toBe("err L1 expected key=value, got 'size'");
+    expect(exec(s, '+a')).toBe('err L1 expected +id type');
+    expect(exec(s, '+')).toBe('err L1 expected +id type');
+    expect(exec(s, '=')).toBe('err L1 expected =id key=value');
+    expect(exec(s, '=a')).toBe("err L1 expected key=value after 'a'");
+    expect(exec(s, '-')).toBe('err L1 expected -id');
+    expect(exec(s, 'ls x')).toBe('err L1 ls takes no arguments');
+    expect(exec(s, 'frobnicate')).toBe("err L1 unknown command 'frobnicate'");
+    expect(s.rev).toBe(0);
+  });
+
+  it('does not report follow-up errors for a node whose add line did not parse', () => {
+    const s = new Scene();
+    expect(exec(s, '+a box size; =a color=red; get a')).toBe("err L1 expected key=value, got 'size'");
+    expect(s.rev).toBe(0);
+  });
+
+  it('a failing query fails the batch before anything is committed', () => {
+    const s = make('+wheel2 box');
+    let fired = 0;
+    s.onChange(() => fired++);
+    expect(exec(s, '+b box\nget wheel3')).toBe("err L2 no node 'wheel3'; did you mean 'wheel2'?");
+    expect(exec(s, '+b box;bounds b nope77;diff 99')).toBe("err L2 no node 'nope77'\nerr L3 no revision 99");
+    expect(exec(s, '+b box;=b rough=2;get b')).toBe('err L2 rough=2 out of range 0..1');
+    expect(exec(s, '-wheel2;get wheel2')).toBe("err L2 no node 'wheel2'");
+    expect(s.rev).toBe(1);
+    expect(fired).toBe(0);
+    expect(exec(s, 'ls')).toBe('wheel2:box');
+  });
+});
+
+describe('queries', () => {
+  it('ls, rev, empty scene', () => {
+    const s = new Scene();
+    expect(exec(s, 'ls;rev;get')).toBe('empty\nr0\nempty');
+    expect(s.rev).toBe(0);
+  });
+
+  it('queries see the scene after the edits of their batch, output before ok', () => {
+    const s = new Scene();
+    expect(exec(s, 'ls\n+a box\nget a\nrev')).toBe('a:box\n+a box\nr1\nok r1');
+  });
+
+  it('get prints parents before children and scene last', () => {
+    const s = make('+w box;+g group;+l light kind=point', '=w parent=g;=scene bg=black ambient=.5');
+    expect(exec(s, 'get')).toBe('+g group\n+w box parent=g\n+l light kind=point\n=scene bg=#000 ambient=.5');
+  });
+
+  it('get with ids keeps the given order', () => {
+    const s = make('+a box;+b sphere r=2');
+    expect(exec(s, 'get b a')).toBe('+b sphere r=2\n+a box');
+    expect(exec(s, 'get scene')).toBe('=scene');
+    exec(s, '=scene bg=#102030');
+    expect(exec(s, 'get scene a')).toBe('=scene bg=#102030\n+a box');
+  });
+
+  it('get output replays into the same scene', () => {
+    const s = make(
+      '+floor plane size=20,30 color=#888 rough=.9',
+      '+wheel cylinder r=.3 h=.2 rot=0,0,90 parent=car;+car group pos=0,.5,0'.split(';').reverse().join(';'),
+      '+body box parent=car size=2,.5,1 color=orange metal=.25 visible=0',
+      '+sun light dir=-1,-1,0 intensity=2;+lamp light kind=point pos=0,3,0 color=yellow',
+      '+cam camera pos=5,5,5 fov=60;=scene cam=cam bg=#000 ambient=.1',
+    );
+    const text = exec(s, 'get');
+    expect(text.split('\n')).toHaveLength(8);
+    const copy = new Scene();
+    expect(exec(copy, text)).toBe('ok r1');
+    expect(exec(copy, 'get')).toBe(text);
+    expect(dump(copy.nodes)).toEqual(text.split('\n'));
+  });
+
+  it('bounds always prints three components', () => {
+    const s = make('+a box;+b box pos=1,2,3 size=2;+g group;+c sphere parent=g pos=0,5,0');
+    expect(exec(s, 'bounds a')).toBe('a min=-.5,-.5,-.5 max=.5,.5,.5');
+    expect(exec(s, 'bounds b a')).toBe('b min=0,1,2 max=2,3,4\na min=-.5,-.5,-.5 max=.5,.5,.5');
+    expect(exec(s, 'bounds g')).toBe('g min=-.5,4.5,-.5 max=.5,5.5,.5');
+    expect(exec(s, 'bounds')).toBe('scene min=-.5,-.5,-.5 max=2,5.5,4');
+    expect(exec(s, '+e group;bounds e')).toBe('e empty\nok r2');
+    expect(exec(new Scene(), 'bounds')).toBe('scene empty');
+  });
+
+  it('help', () => {
+    const s = new Scene();
+    const text = exec(s, 'help');
+    expect(text.split('\n').length).toBeLessThan(12);
+    for (const word of ['box', 'sphere', 'cylinder', 'plane', 'group', 'light', 'camera', 'scene', '+id', '=id', '-id', 'ls', 'get', 'bounds', 'diff', 'undo', '#rgb']) {
+      expect(text).toContain(word);
+    }
+    expect(exec(s, 'help box')).toBe('box pos=0 rot=0 scale=1 parent=none visible=1 color=#ccc metal=0 rough=.5 size=1');
+    expect(exec(s, 'help light')).toContain(' kind=sun|point ');
+    expect(exec(s, 'help scene')).toBe('scene bg=#1a1d23 ambient=.25 cam=none');
+    expect(exec(s, 'help bx')).toBe("err L1 unknown type 'bx'; did you mean 'box'?");
+  });
+});
+
+describe('diff', () => {
+  function replayed(s: Scene, rev: number): string {
+    const old = new Scene();
+    const start = dump(s.at(rev)!);
+    if (start.length > 0) expect(exec(old, start.join('\n'))).toMatch(/^ok r/);
+    const lines = diffNodes(s.at(rev)!, s.nodes);
+    if (lines.length > 0) expect(exec(old, lines.join('\n'))).toMatch(/^ok r/);
+    return exec(old, 'get');
+  }
+
+  it('prints removals, additions, then changed keys', () => {
+    const s = make('+a box color=red;+b sphere;+c box pos=1,0,0', '-b;+d plane;=a color=#ccc rough=1;=scene ambient=1');
+    const expected = '-b\n+d plane\n=a color=#ccc rough=1\n=scene ambient=1';
+    expect(exec(s, 'diff 1')).toBe(expected);
+    expect(exec(s, 'diff r1')).toBe(expected);
+    expect(exec(s, 'diff 2')).toBe('same');
+    expect(exec(s, 'diff 0')).toBe('+a box rough=1\n+c box pos=1,0,0\n+d plane\n=scene ambient=1');
+    expect(exec(s, 'diff 99')).toBe('err L1 no revision 99');
+    expect(exec(s, 'diff')).toBe('err L1 expected diff <rev>');
+    expect(sorted(replayed(s, 1))).toEqual(sorted(exec(s, 'get')));
+  });
+
+  it('diff against the pre-batch revision inside an edit batch', () => {
+    const s = make('+a box');
+    expect(exec(s, '=a metal=1;diff 1')).toBe('=a metal=1\nok r2');
+  });
+
+  it('replays across removed subtrees, reparenting and retyping', () => {
+    const s = make(
+      '+car group;+body box parent=car;+w box parent=body;+keep sphere parent=car;+g group;+h group parent=g;+cam camera;=scene cam=cam',
+      '=keep parent=none;-car;=h parent=none;=g parent=h;-cam;+cam light;+eye camera fov=70;=scene cam=eye;+body sphere r=2',
+    );
+    const lines = exec(s, 'diff 1').split('\n');
+    expect(lines.filter((l) => l.startsWith('-'))).toEqual(['-car', '-cam']);
+    expect(lines).toContain('+keep sphere');
+    expect(lines).toContain('+cam light');
+    expect(sorted(replayed(s, 1))).toEqual(sorted(exec(s, 'get')));
+    expect(sorted(replayed(s, 0))).toEqual(sorted(exec(s, 'get')));
+  });
+
+  it('diffNodes of identical states is empty', () => {
+    const s = make('+a box');
+    expect(diffNodes(s.nodes, s.nodes)).toEqual([]);
+    expect(dump(new Scene().nodes)).toEqual([]);
+  });
+});
+
+describe('history', () => {
+  it('undo and redo', () => {
+    const s = make('+a box', '+b box', '+c box');
+    expect(exec(s, 'undo')).toBe('ok r2');
+    expect(exec(s, 'undo 2')).toBe('ok r0');
+    expect(exec(s, 'undo')).toBe('err L1 nothing to undo');
+    expect(exec(s, 'redo 3')).toBe('ok r3');
+    expect(exec(s, 'redo')).toBe('err L1 nothing to redo');
+    expect(exec(s, 'undo')).toBe('ok r2');
+    expect(exec(s, '+d box')).toBe('ok r4');
+    expect(exec(s, 'ls')).toBe('a:box b:box d:box');
+  });
+
+  it('must be the only line', () => {
+    const s = make('+a box');
+    expect(exec(s, '+b box\nundo')).toBe('err L2 undo must be the only line');
+    expect(exec(s, 'redo;ls')).toBe('err L1 redo must be the only line');
+    expect(exec(s, 'undo x')).toBe("err L1 bad number 'x' for undo");
+    expect(s.rev).toBe(1);
+    expect(exec(s, 'ls')).toBe('a:box');
+  });
+});

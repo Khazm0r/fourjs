@@ -10,6 +10,7 @@ import { colorToLinear, resolve } from './schema';
 import { isVisible, worldMatrix } from './query';
 import { PRISM, WEDGE, activeCamera, hitUnit, rayDir, targets } from './look';
 import type { Planes } from './look';
+import { MAX_LIGHTS } from './render/shader';
 
 export interface Image {
   width: number;
@@ -18,7 +19,6 @@ export interface Image {
   data: Uint8Array;
 }
 
-const MAX_LIGHTS = 4;
 const DEFAULT_LIGHT: SceneNode = { id: '', type: 'light', props: {} };
 
 interface Light {
@@ -37,6 +37,8 @@ interface Surface {
   diffuse: Vec3;
   spec: Vec3;
   shininess: number;
+  /** Distance of the mesh's own origin from the world origin. */
+  reach: number;
 }
 
 const vec = (v: Value | undefined): Vec3 => v as unknown as Vec3;
@@ -76,14 +78,16 @@ function lights(nodes: Nodes): Light[] {
   return out;
 }
 
-const FAR = 1e4;
-const SHADOW_OFFSET = 1e-3;
+// A hit point carries the rounding error of the coordinates it was computed from (the eye, the
+// point, the mesh's origin). A shadow ray starts this share of the largest of them off the
+// surface, so the surface does not shadow itself at any scene scale.
+const SHADOW_OFFSET = 1e-6;
 
 /**
  * Is there anything between `origin` and a light infinitely far away along `dir`?
  * A solid counts when the ray passes through any part of it, also when `origin` lies
  * inside it, which is what a shadow map sees. `hitUnit` only reports entries from
- * outside, so the ray is walked backwards from far away: it enters the solid before
+ * outside, so the ray is walked backwards from beyond the solid: it enters the solid before
  * it gets back to `origin` exactly when the solid is in the way.
  */
 function blocked(surfaces: readonly Surface[], origin: Vec3, dir: Vec3): boolean {
@@ -97,8 +101,12 @@ function blocked(surfaces: readonly Surface[], origin: Vec3, dir: Vec3): boolean
       if (t > 0 && Math.abs(o[0] + t * d[0]) <= 0.5 && Math.abs(o[2] + t * d[2]) <= 0.5) return true;
       continue;
     }
-    const far: Vec3 = [o[0] + d[0] * FAR, o[1] + d[1] * FAR, o[2] + d[2] * FAR];
-    if (hitUnit(s.type, far, [-d[0], -d[1], -d[2]], 0) < FAR) return true;
+    const len = Math.hypot(d[0], d[1], d[2]);
+    if (!(len > 0)) continue;
+    // Every unit shape lies within 2 of its origin, so this far along the ray is past it.
+    const far = (Math.hypot(o[0], o[1], o[2]) + 2) / len;
+    const start: Vec3 = [o[0] + d[0] * far, o[1] + d[1] * far, o[2] + d[2] * far];
+    if (hitUnit(s.type, start, [-d[0], -d[1], -d[2]], 0) < far) return true;
   }
   return false;
 }
@@ -170,6 +178,7 @@ export function renderImage(nodes: Nodes, width: number, height: number, samples
     const rough = Math.min(1, Math.max(0, p['rough'] as number));
     const a = Math.max(rough * rough, 0.001);
     const mix = (c: number): number => 0.04 + (c - 0.04) * metal;
+    const world = worldMatrix(nodes, t.id);
     return {
       type: t.type,
       inverse: t.inverse,
@@ -177,9 +186,11 @@ export function renderImage(nodes: Nodes, width: number, height: number, samples
       diffuse: [base[0] * (1 - metal), base[1] * (1 - metal), base[2] * (1 - metal)],
       spec: [mix(base[0]), mix(base[1]), mix(base[2])],
       shininess: Math.min(2048, Math.max(1, 2 / (a * a) - 2)),
+      reach: Math.hypot(world[12]!, world[13]!, world[14]!),
     };
   });
   const eyes = surfaces.map((s) => transformPoint(s.inverse, cam.eye));
+  const eyeReach = Math.hypot(cam.eye[0], cam.eye[1], cam.eye[2]);
 
   const data = new Uint8Array(width * height * 3);
   const n = Math.max(1, Math.floor(samples));
@@ -241,11 +252,8 @@ export function renderImage(nodes: Nodes, width: number, height: number, samples
             const nDotL = Math.max(normal[0] * l[0] + normal[1] * l[1] + normal[2] * l[2], 0);
             if (nDotL === 0) continue;
             if (lamp.shadow) {
-              const from: Vec3 = [
-                pos[0] + normal[0] * SHADOW_OFFSET,
-                pos[1] + normal[1] * SHADOW_OFFSET,
-                pos[2] + normal[2] * SHADOW_OFFSET,
-              ];
+              const lift = SHADOW_OFFSET * Math.max(eyeReach, s.reach, Math.hypot(pos[0], pos[1], pos[2]));
+              const from: Vec3 = [pos[0] + normal[0] * lift, pos[1] + normal[1] * lift, pos[2] + normal[2] * lift];
               if (blocked(surfaces, from, l)) continue;
             }
             const h = normalize([l[0] + view[0], l[1] + view[1], l[2] + view[2]]);

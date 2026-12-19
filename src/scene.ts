@@ -1,10 +1,14 @@
-import { MESH_TYPES, TYPES, coerce, isDefault, resolve, suggest } from './schema';
-import { bounds, shapeScale, solidIds, unitHalf, worldMatrix } from './query';
-import { cross, invert, normalize, transformPoint } from './math';
+import { MESH_TYPES, TYPES, checkRange, checkStep, coerce, formatNum, isDefault, resolve, suggest } from './schema';
+import { bounds, isVisible, shapeScale, unitHalf, worldMatrix } from './query';
+import { cameraAxes, invert, transformDir, transformPoint } from './math';
 import type { Vec3 } from './math';
-import type { ApplyResult, NodeType, Nodes, Op, OpError, PropSpec, Raw, SceneNode, Value } from './types';
+import { animate } from './anim';
+import { MAX_LIGHTS } from './render/shader';
+import type { ApplyResult, Bounds, NodeType, Nodes, Op, OpError, PropSpec, Raw, SceneNode, Value } from './types';
 
 const ID_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+/** Words that mean something else where an id is expected: `target=none`, `fit=all`, `at now`. */
+const RESERVED: readonly string[] = ['none', 'all', 'now'];
 const MAX_REVISIONS = 256;
 const COMPONENTS: Readonly<Record<string, readonly string[]>> = { vec3: ['x', 'y', 'z'], vec2: ['x', 'y'] };
 const NUM: PropSpec = { kind: 'num', def: 0, doc: '' };
@@ -36,7 +40,10 @@ function makeNode(id: string, type: NodeType, props: Props): SceneNode {
 }
 
 function noNode(draft: Draft, id: string): string {
-  return `no node '${id}'${hint(id, draft.keys())}`;
+  // `get` prints a child as parent/id, but only the last part is its id.
+  const tail = id.slice(id.lastIndexOf('/') + 1);
+  if (tail !== id && draft.has(tail)) return `no node '${id}'; ids are flat, use '${tail}'`;
+  return `no node '${id}'${hint(tail, draft.keys())}`;
 }
 
 /** Validates a ref value against the draft. Throws with the message for the OpError. */
@@ -77,10 +84,10 @@ function applyProps(
   const props: Props = { ...base };
   const errors: string[] = [];
   const helpers: Record<string, Raw> = {};
-  const hadPos = base['pos'] !== undefined || Object.keys(raw).some((k) => k === 'pos' || k.startsWith('pos.'));
+  const hadPos = Object.keys(raw).some((k) => k === 'pos' || k.startsWith('pos.'));
   for (const key of Object.keys(raw)) {
     const value = raw[key] as Raw;
-    if (HELPERS[key]?.(type)) {
+    if (has(HELPERS, key) && HELPERS[key]?.(type)) {
       helpers[key] = value;
       continue;
     }
@@ -97,15 +104,16 @@ function applyProps(
         const i = names.indexOf(comp);
         if (i < 0) throw new Error(`unknown component '${comp}' of ${name}; use ${names.join(',')}`);
         const n = coerce(NUM, value, key) as number;
+        checkStep(spec, value, n, key);
         const cur = (props[name] ?? spec.def) as readonly number[];
         const vec = cur.slice();
         vec[i] = n;
         next = coerce(spec, vec, name);
-      } else if (spec.kind === 'ref') {
+      } else if (spec.kind === 'ref' || spec.kind === 'path') {
+        // `none` clears a ref or a path.
         if (value !== 'none') {
-          const target = coerce(spec, value, name) as string;
-          checkRef(draft, id, name, spec, target);
-          next = target;
+          next = coerce(spec, value, name);
+          if (spec.kind === 'ref') checkRef(draft, id, name, spec, next as string);
         }
       } else {
         next = coerce(spec, value, name);
@@ -148,6 +156,11 @@ function halfHeight(type: NodeType, props: Readonly<Props>): number {
   return unitHalf(node)[1] * shapeScale(node)[1] * Math.abs(scale[1] ?? 1);
 }
 
+function parentOf(node: SceneNode): string | undefined {
+  const p = node.props['parent'];
+  return typeof p === 'string' ? p : undefined;
+}
+
 function applyHelpers(
   draft: Draft,
   id: string,
@@ -165,9 +178,22 @@ function applyHelpers(
     if (isDefault(spec, next)) delete props['pos'];
     else props['pos'] = next;
   };
+  // The scene at second 0 with this node as the line leaves it: what `view`, `bounds` and `pick` answer for.
+  const posed = (): Nodes => animate(new Map(draft).set(id, { id, type, props: { ...props } }), 0);
+  // A helper measures the node as an anim poses it, so a stored value for a number the anim drives would mean nothing.
+  const free = (name: string, axes: string): void => {
+    for (const a of draft.values()) {
+      const path = a.props['prop'];
+      if (a.type !== 'anim' || a.props['target'] !== id || typeof path !== 'string') continue;
+      if (path.startsWith(`${name}.`) && axes.includes(path.slice(name.length + 1))) {
+        throw new Error(`${path} of '${id}' is driven by anim '${a.id}'; remove it or set from/to`);
+      }
+    }
+  };
 
   if ('xz' in helpers) {
     const v = coerce({ kind: 'vec2', def: [0, 0], doc: '' }, helpers['xz'] as Raw, 'xz') as readonly number[];
+    free('pos', 'xz');
     setPos((pos) => {
       pos[0] = v[0] as number;
       pos[2] = v[1] as number;
@@ -177,8 +203,10 @@ function applyHelpers(
   if ('bottom' in helpers && 'on' in helpers) throw new Error('use bottom or on, not both');
   if ('bottom' in helpers) {
     const floor = coerce(NUM, helpers['bottom'] as Raw, 'bottom') as number;
+    free('pos', 'y');
+    const half = halfHeight(type, (posed().get(id) as SceneNode).props);
     setPos((pos) => {
-      pos[1] = floor + halfHeight(type, props);
+      pos[1] = floor + half;
     });
   }
   if ('on' in helpers) {
@@ -187,49 +215,71 @@ function applyHelpers(
     if (!other) throw new Error(noNode(draft, otherId));
     if (!isMeshType(other.type)) throw new Error(`on needs a mesh, '${otherId}' is ${article(other.type)}`);
     if (otherId === id) throw new Error(`'${id}' cannot rest on itself`);
-    // The middle of the other mesh's top in world space, brought into this node's parent space.
-    const box = bounds(draft, [otherId]);
-    if (!box) throw new Error(`on needs a mesh, '${otherId}' is ${article(other.type)}`);
-    let top: Vec3 = [(box.min[0] + box.max[0]) / 2, box.max[1], (box.min[2] + box.max[2]) / 2];
+    // Moving a node moves what is below it, so it can never come to rest there.
+    for (let cur = draft.get(parentOf(other) ?? ''); cur; cur = draft.get(parentOf(cur) ?? '')) {
+      if (cur.id === id) throw new Error(`'${id}' cannot rest on its own descendant '${otherId}'`);
+    }
+    const nodes = posed();
+    // Each mesh alone: what is below the other one is not its top, and may be this very node.
+    const top = bounds(nodes, [otherId], false);
+    const own = bounds(nodes, [id], false);
+    if (!top || !own) throw new Error(`on needs a mesh, '${otherId}' is ${article(other.type)}`);
+    // A line that gives no position of its own also centres the node on the other one.
+    const centre = !hadPos && !('xz' in helpers);
+    free('pos', centre ? 'xyz' : 'y');
+    // The way to go in world space until the underside touches the other mesh's top.
+    let move: Vec3 = [
+      centre ? (top.min[0] + top.max[0] - own.min[0] - own.max[0]) / 2 : 0,
+      top.max[1] - own.min[1],
+      centre ? (top.min[2] + top.max[2] - own.min[2] - own.max[2]) / 2 : 0,
+    ];
     const parent = props['parent'];
     if (typeof parent === 'string') {
-      const inverse = invert(worldMatrix(draft, parent));
+      const inverse = invert(worldMatrix(nodes, parent));
       if (!inverse) throw new Error(`cannot place inside '${parent}': its scale is zero`);
-      top = transformPoint(inverse, top);
+      move = transformDir(inverse, move);
     }
-    // A node that was given no position of its own is also centred on the other one.
-    const centre = !hadPos && !('xz' in helpers);
     setPos((pos) => {
-      if (centre) {
-        pos[0] = top[0];
-        pos[2] = top[2];
-      }
-      pos[1] = top[1] + halfHeight(type, props);
+      for (let k = 0; k < 3; k++) pos[k] = (pos[k] as number) + (move[k] as number);
     });
   }
 
   if ('fit' in helpers) {
     const what = String(helpers['fit']);
     if (what !== 'all' && !draft.has(what)) throw new Error(noNode(draft, what));
-    // `all` leaves out planes: a wide ground would push the camera so far back that nothing else is visible.
-    const solids = solidIds(draft);
-    const box = bounds(draft, what !== 'all' ? [what] : solids);
+    const nodes = posed();
+    let box: Bounds | null;
+    if (what === 'all') {
+      // Planes are left out: a wide ground would push the camera so far back that nothing else is visible.
+      const seen = [...nodes.values()].filter((n) => isMeshType(n.type) && isVisible(nodes, n.id));
+      const solids = seen.filter((n) => n.type !== 'plane');
+      box = seen.length > 0 ? bounds(nodes, (solids.length > 0 ? solids : seen).map((n) => n.id), false) : null;
+    } else {
+      box = bounds(nodes, [what]);
+    }
     if (!box) throw new Error(what === 'all' ? 'nothing to fit' : `'${what}' has nothing to fit`);
-    const cam = resolve({ id: '', type, props });
-    const eye = cam['pos'] as unknown as Vec3;
-    const target = cam['target'] as unknown as Vec3;
-    // Same camera axes as math.lookAt: z points from the target back to the eye.
-    let z = normalize([eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]]);
-    if (z[0] === 0 && z[1] === 0 && z[2] === 0) z = normalize([4, 3, 6]);
-    let x = cross([0, 1, 0], z);
-    if (Math.hypot(x[0], x[1], x[2]) < 1e-6) x = cross([0, 0, -1], z);
-    x = normalize(x);
-    const y = cross(z, x);
+    free('pos', 'xyz');
+    free('target', 'xyz');
+    const cam = resolve(nodes.get(id) as SceneNode);
+    let eye = cam['pos'] as unknown as Vec3;
+    let target = cam['target'] as unknown as Vec3;
+    // pos and target are stored in the parent's space; the fit is worked out in world space.
+    const parent = props['parent'];
+    const toWorld = typeof parent === 'string' ? worldMatrix(nodes, parent) : undefined;
+    const toLocal = toWorld && invert(toWorld);
+    if (toWorld) {
+      if (!toLocal) throw new Error(`cannot fit inside '${String(parent)}': its scale is zero`);
+      eye = transformPoint(toWorld, eye);
+      target = transformPoint(toWorld, target);
+    }
+    const { x, y, z } = cameraAxes(eye, target);
     const centre: Vec3 = [(box.min[0] + box.max[0]) / 2, (box.min[1] + box.max[1]) / 2, (box.min[2] + box.max[2]) / 2];
     const tanV = Math.tan(((cam['fov'] as number) * Math.PI) / 360);
     const tanH = tanV * aspect;
     // The smallest distance at which every corner of the box is inside the frame.
     let dist = 0;
+    // How far the farthest corner lies behind the centre, along the view direction.
+    let depth = 0;
     for (let c = 0; c < 8; c++) {
       const r: Vec3 = [
         (c & 1 ? box.max[0] : box.min[0]) - centre[0],
@@ -240,29 +290,51 @@ function applyHelpers(
       const py = r[0] * y[0] + r[1] * y[1] + r[2] * y[2];
       const pz = r[0] * z[0] + r[1] * z[1] + r[2] * z[2];
       dist = Math.max(dist, pz + Math.abs(px) / tanH, pz + Math.abs(py) / tanV);
+      depth = Math.max(depth, -pz);
     }
     dist = Math.max(dist * 1.08, (cam['near'] as number) * 2);
+    // Content further away than the far plane would be cut off, so far reaches behind the farthest corner.
+    if (dist + depth > (cam['far'] as number)) props['far'] = round2((dist + depth) * 2);
+    let at: Vec3 = centre;
+    let from: Vec3 = [centre[0] + z[0] * dist, centre[1] + z[1] * dist, centre[2] + z[2] * dist];
+    if (toLocal) {
+      at = transformPoint(toLocal, at);
+      from = transformPoint(toLocal, from);
+    }
     const set = (key: string, v: number[]): void => {
       const spec = TYPES[type][key] as PropSpec;
       const next = coerce(spec, v.map(round2), key);
       if (isDefault(spec, next)) delete props[key];
       else props[key] = next;
     };
-    set('target', [...centre]);
-    set('pos', [centre[0] + z[0] * dist, centre[1] + z[1] * dist, centre[2] + z[2] * dist]);
+    set('target', [...at]);
+    set('pos', [...from]);
   }
 }
 
-/** Copies everything below `srcId` under `dstId`, and the animations that drive the copied nodes. */
-function copySubtree(draft: Draft, srcId: string, dstId: string): string | undefined {
+/**
+ * Copies everything below `srcId` under `dstId`, and the animations that drive the copied nodes.
+ * `ownTarget` says the line gave the copy a `target` itself, which is then left alone.
+ */
+function copySubtree(draft: Draft, srcId: string, dstId: string, ownTarget: boolean): string | undefined {
   const renamed = new Map<string, string>([[srcId, dstId]]);
-  const before = [...draft.values()];
+  // The source of every id this copy made, to name both sides when two sources get the same id.
+  const made = new Map<string, string>();
+  const clash = (from: SceneNode, newId: string, role: string): string => {
+    const twin = made.get(newId);
+    if (twin !== undefined) return `cannot copy '${srcId}': '${twin}' and '${from.id}' would both become '${newId}'; rename one`;
+    return `cannot copy '${srcId}': its ${role} '${from.id}' would become '${newId}', which exists; rename one`;
+  };
+  const before = [...draft.values()].filter((n) => n.id !== dstId);
+  // `src_x` becomes `dst_x`, so a copy of a copy does not pile up prefixes.
+  const rename = (name: string): string => `${dstId}_${name.startsWith(`${srcId}_`) ? name.slice(srcId.length + 1) : name}`;
   const walk = (from: string, to: string): string | undefined => {
     for (const child of before) {
-      if (child.props['parent'] !== from || child.id === dstId) continue;
-      const newId = `${dstId}_${child.id}`;
-      if (draft.has(newId)) return `'${newId}' already exists`;
+      if (child.props['parent'] !== from) continue;
+      const newId = rename(child.id);
+      if (draft.has(newId)) return clash(child, newId, 'child');
       draft.set(newId, makeNode(newId, child.type, { ...child.props, parent: to }));
+      made.set(newId, child.id);
       renamed.set(child.id, newId);
       const problem = walk(child.id, newId);
       if (problem !== undefined) return problem;
@@ -271,43 +343,75 @@ function copySubtree(draft: Draft, srcId: string, dstId: string): string | undef
   };
   const problem = walk(srcId, dstId);
   if (problem !== undefined) return problem;
+  // A copied anim that drives a node below itself drives the copy of that node.
+  const copy = draft.get(dstId);
+  const driven = copy?.props['target'];
+  const inner = copy?.type === 'anim' && !ownTarget && typeof driven === 'string' ? renamed.get(driven) : undefined;
+  if (copy && inner !== undefined) draft.set(dstId, makeNode(dstId, 'anim', { ...copy.props, target: inner }));
   for (const a of before) {
     const target = a.props['target'];
     if (a.type !== 'anim' || typeof target !== 'string' || renamed.has(a.id)) continue;
     const to = renamed.get(target);
     if (to === undefined) continue;
-    const newId = `${dstId}_${a.id}`;
-    if (draft.has(newId)) return `'${newId}' already exists`;
+    const newId = rename(a.id);
+    if (draft.has(newId)) return clash(a, newId, 'anim');
     draft.set(newId, makeNode(newId, 'anim', { ...a.props, target: to }));
+    made.set(newId, a.id);
   }
   return undefined;
 }
 
-/** An anim must name a number its target really has. Returns the problem, if any. */
+/** An anim must drive a node that can move, name a number it really has, and stay inside that number's range. */
 function checkAnim(draft: Draft, id: string): string | undefined {
   const node = draft.get(id);
   if (!node || node.type !== 'anim') return undefined;
   const targetId = node.props['target'];
-  const path = node.props['prop'];
-  if (typeof targetId !== 'string' || typeof path !== 'string') return undefined;
+  if (typeof targetId !== 'string') return undefined;
   const target = draft.get(targetId);
   if (!target) return undefined;
+  if (target.type === 'anim' || target.type === 'scene') {
+    return `target must be a mesh, group, light or camera, '${targetId}' is ${article(target.type)}`;
+  }
+  const path = node.props['prop'];
+  if (typeof path !== 'string') return undefined;
   const dot = path.indexOf('.');
   const name = dot < 0 ? path : path.slice(0, dot);
   const specs = TYPES[target.type];
   const spec = has(specs, name) ? specs[name] : undefined;
   if (!spec) return `unknown prop '${name}' on ${target.type}${hint(name, Object.keys(specs))}`;
   const names = COMPONENTS[spec.kind];
-  if (dot < 0) return spec.kind === 'num' ? undefined : `${name} is not a number${names ? `; use ${name}.${names[0]}` : ''}`;
-  if (!names) return `${name} has no components`;
-  return names.includes(path.slice(dot + 1)) ? undefined : `unknown component '${path.slice(dot + 1)}' of ${name}; use ${names.join(',')}`;
+  if (dot < 0) {
+    if (spec.kind !== 'num') return `${name} is not a number${names ? `; use ${name}.${names[0]}` : ''}`;
+  } else {
+    if (!names) return `${name} has no components`;
+    if (!names.includes(path.slice(dot + 1))) return `unknown component '${path.slice(dot + 1)}' of ${name}; use ${names.join(',')}`;
+  }
+  // Every ease stays between from and to, so the two ends are enough to check.
+  const ends = resolve(node);
+  const problems: string[] = [];
+  for (const end of ['from', 'to']) {
+    const value = ends[end] as number;
+    try {
+      checkRange(spec, value, name);
+    } catch (e) {
+      problems.push(`${end}=${formatNum(value)}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  if (problems.length > 0) return problems.join(' | ');
+  // Two legal ends of opposite sign still have the forbidden 0 between them.
+  const from = ends['from'] as number;
+  const to = ends['to'] as number;
+  if (spec.nonzero === true && from * to < 0) return `${path} from ${formatNum(from)} to ${formatNum(to)} passes through 0`;
+  return undefined;
 }
 
-function applyOp(draft: Draft, op: Op, aspect: number): string | undefined {
+/** `removed` collects the ids the batch's `del` ops took out, so naming one of them again is not an error. */
+function applyOp(draft: Draft, op: Op, aspect: number, removed: Set<string>): string | undefined {
   switch (op.op) {
     case 'add': {
       const { id } = op;
       if (typeof id !== 'string' || !ID_RE.test(id)) return `bad id '${String(id)}'`;
+      if (RESERVED.includes(id)) return `'${id}' is a reserved word`;
       if (draft.has(id)) return `'${id}' already exists`;
       let type = op.type;
       let base: Readonly<Props> = {};
@@ -323,10 +427,21 @@ function applyOp(draft: Draft, op: Op, aspect: number): string | undefined {
         const known = Object.keys(TYPES).filter((t) => t !== 'scene');
         return `unknown type '${String(type)}'${hint(String(type), known)}`;
       }
-      const res = applyProps(draft, id, type as NodeType, base, op.props ?? {}, aspect);
+      // A copy brings its children and anims along first, so the line's helpers see an anim that drives the copy.
+      let copyProblem: string | undefined;
+      if (op.like !== undefined) {
+        draft.set(id, makeNode(id, type as NodeType, { ...base }));
+        removed.delete(id);
+        copyProblem = copySubtree(draft, op.like, id, op.props !== undefined && has(op.props, 'target'));
+      }
+      // The copy step may have pointed a copied anim at its copied target, so start from the node as it is now.
+      const res = applyProps(draft, id, type as NodeType, draft.get(id)?.props ?? base, op.props ?? {}, aspect);
       draft.set(id, makeNode(id, type as NodeType, res.props));
-      const copyProblem = op.like === undefined ? undefined : copySubtree(draft, op.like, id);
-      return res.error ?? copyProblem ?? checkAnim(draft, id);
+      removed.delete(id);
+      let lights = 0;
+      for (const n of draft.values()) if (n.type === 'light') lights++;
+      const tooMany = type === 'light' || op.like !== undefined ? lights > MAX_LIGHTS : false;
+      return res.error ?? copyProblem ?? (tooMany ? `at most ${MAX_LIGHTS} lights` : checkAnim(draft, id));
     }
     case 'set': {
       const node = draft.get(op.id);
@@ -339,7 +454,7 @@ function applyOp(draft: Draft, op: Op, aspect: number): string | undefined {
     }
     case 'del': {
       const node = draft.get(op.id);
-      if (!node) return noNode(draft, op.id);
+      if (!node) return removed.has(op.id) ? undefined : noNode(draft, op.id);
       if (node.type === 'scene') return `cannot remove '${node.id}'`;
       const gone = new Set<string>([node.id]);
       for (let grew = true; grew; ) {
@@ -352,7 +467,10 @@ function applyOp(draft: Draft, op: Op, aspect: number): string | undefined {
           }
         }
       }
-      for (const id of gone) draft.delete(id);
+      for (const id of gone) {
+        draft.delete(id);
+        removed.add(id);
+      }
       for (const n of draft.values()) {
         const specs = TYPES[n.type];
         let props: Props | undefined;
@@ -400,8 +518,9 @@ export class Scene {
     if (ops.length === 0) return { ok: true, rev: this.rev };
     const draft: Draft = new Map(this.nodes);
     const errors: OpError[] = [];
+    const removed = new Set<string>();
     ops.forEach((op, index) => {
-      const msg = applyOp(draft, op, aspect);
+      const msg = applyOp(draft, op, aspect, removed);
       if (msg !== undefined) errors.push({ index, msg });
     });
     if (errors.length > 0) return { ok: false, errors };
@@ -435,8 +554,9 @@ export class Scene {
 
   private move(delta: number, n: number, empty: string): ApplyResult {
     if (!Number.isInteger(n) || n < 1) return { ok: false, errors: [{ index: 0, msg: `bad count '${n}'` }] };
-    const target = this.cursor + delta;
-    if (target < 0 || target >= this.history.length) return { ok: false, errors: [{ index: 0, msg: empty }] };
+    // A count larger than the history moves as far as the history goes.
+    const target = Math.min(Math.max(this.cursor + delta, 0), this.history.length - 1);
+    if (target === this.cursor) return { ok: false, errors: [{ index: 0, msg: empty }] };
     this.cursor = target;
     this.notify();
     return { ok: true, rev: this.rev };

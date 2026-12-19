@@ -3,10 +3,10 @@
 // sees (`view`) and gets a few tokens of text back instead of a screenshot.
 
 import type { MeshType, Nodes, SceneNode } from './types';
-import { cross, invert, multiply, normalize, transformDir, transformPoint } from './math';
+import { cameraAxes, invert, multiply, transformDir, transformPoint } from './math';
 import type { Mat4, Vec3 } from './math';
 import { MESH_TYPES, resolve } from './schema';
-import { isVisible, shapeMatrix, worldMatrix } from './query';
+import { isVisible, shapeMatrix, unitHalf, worldMatrix } from './query';
 
 export interface Camera {
   eye: Vec3;
@@ -37,13 +37,8 @@ export function activeCamera(nodes: Nodes): Camera {
     eye = transformPoint(m, eye);
     target = transformPoint(m, target);
   }
-  // Same basis as math.lookAt, so rays agree with the rendered image.
-  let z = normalize([eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]]);
-  if (z[0] === 0 && z[1] === 0 && z[2] === 0) z = [0, 0, 1];
-  let x = cross([0, 1, 0], z);
-  if (Math.hypot(x[0], x[1], x[2]) < 1e-6) x = cross([0, 0, -1], z);
-  x = normalize(x);
-  const y = cross(z, x);
+  // The axes math.lookAt uses, so rays agree with the rendered image.
+  const { x, y, z } = cameraAxes(eye, target);
   return {
     eye,
     x,
@@ -84,6 +79,14 @@ function hitConvex(planes: Planes, o: Vec3, d: Vec3, tMin: number): number {
 
 /** Smallest t >= tMin where origin + t * dir enters the unit shape, in the shape's local space. */
 export function hitUnit(type: MeshType, o: Vec3, d: Vec3, tMin: number): number {
+  // A local direction shrinks with the size of the mesh; with a unit direction the tolerances below hold at any size.
+  const len = Math.hypot(d[0], d[1], d[2]);
+  if (!(len > 0) || !Number.isFinite(len)) return Infinity;
+  return enterUnit(type, o, [d[0] / len, d[1] / len, d[2] / len], tMin * len) / len;
+}
+
+/** `hitUnit` for a unit direction. */
+function enterUnit(type: MeshType, o: Vec3, d: Vec3, tMin: number): number {
   switch (type) {
     case 'box': {
       let t0 = -Infinity;
@@ -134,32 +137,48 @@ export function hitUnit(type: MeshType, o: Vec3, d: Vec3, tMin: number): number 
       return best;
     }
     case 'cone': {
-      // Tip at y = .5, base radius 1 at y = -.5: x^2 + z^2 = (.5 - y)^2.
-      let best = Infinity;
+      // Tip at y = .5, base radius 1 at y = -.5: inside where x^2 + z^2 <= (.5 - y)^2 and -.5 <= y <= .5.
+      // The solid is convex, so the ray is inside it for one stretch t0..t1 and only t0 counts.
+      let t0 = -Infinity;
+      let t1 = Infinity;
+      if (Math.abs(d[1]) < 1e-12) {
+        if (o[1] < -0.5 || o[1] > 0.5) return Infinity;
+      } else {
+        const lo = (-0.5 - o[1]) / d[1];
+        const hi = (0.5 - o[1]) / d[1];
+        t0 = Math.min(lo, hi);
+        t1 = Math.max(lo, hi);
+      }
+      // f(t) = a t^2 + 2 b t + c is negative inside the double cone; below the tip that is the solid.
       const k = 0.5 - o[1];
       const a = d[0] * d[0] + d[2] * d[2] - d[1] * d[1];
       const b = o[0] * d[0] + o[2] * d[2] + k * d[1];
       const c = o[0] * o[0] + o[2] * o[2] - k * k;
-      const roots: number[] = [];
       if (Math.abs(a) < 1e-12) {
-        if (Math.abs(b) > 1e-12) roots.push(-c / (2 * b));
+        // Parallel to the side: f is a line.
+        if (Math.abs(b) < 1e-12) {
+          if (c > 0) return Infinity;
+        } else if (b < 0) t0 = Math.max(t0, -c / (2 * b));
+        else t1 = Math.min(t1, -c / (2 * b));
       } else {
         const disc = b * b - a * c;
-        if (disc >= 0) {
-          const s = Math.sqrt(disc);
-          roots.push((-b - s) / a, (-b + s) / a);
+        if (disc < 0 && a > 0) return Infinity;
+        // Both roots without cancellation.
+        const q = -(b + (b < 0 ? -1 : 1) * Math.sqrt(Math.max(disc, 0)));
+        const r0 = q / a;
+        const r1 = q === 0 ? r0 : c / q;
+        const first = Math.min(r0, r1);
+        const last = Math.max(r0, r1);
+        if (a > 0) {
+          t0 = Math.max(t0, first);
+          t1 = Math.min(t1, last);
+        } else {
+          // Steeper than the side: below the tip after the last root going down, before the first going up.
+          if (d[1] < 0) t0 = Math.max(t0, last);
+          else t1 = Math.min(t1, first);
         }
       }
-      for (const t of roots) {
-        if (t >= tMin && t < best && Math.abs(o[1] + t * d[1]) <= 0.5) best = t;
-      }
-      if (d[1] > 1e-12) {
-        const t = (-0.5 - o[1]) / d[1];
-        const px = o[0] + t * d[0];
-        const pz = o[2] + t * d[2];
-        if (t >= tMin && t < best && px * px + pz * pz <= 1) best = t;
-      }
-      return best;
+      return t0 <= t1 && t0 >= tMin ? t0 : Infinity;
     }
     case 'wedge':
       return hitConvex(WEDGE, o, d, tMin);
@@ -233,13 +252,28 @@ export interface View {
   hidden: string[];
   /** For each hidden node, the node that covers most of it. */
   hiddenBy: Record<string, string>;
-  /** Not in the frame at all (outside it, behind the camera, or facing away). */
+  /**
+   * In the frame and not covered, yet no ray hits it: too small or thin for the grid,
+   * a plane seen from below, or a mesh the camera is inside of.
+   */
+  unseen: string[];
+  /** Not in the frame: its bounds lie outside it or behind the camera. */
   offscreen: string[];
   /** Share of the frame showing the background. */
   background: number;
 }
 
 const GRID_H = 108;
+
+/** Where a world point lies for the camera: frame coordinates times depth, and the depth along the viewing direction. */
+function toCamera(c: Camera, p: Vec3): Vec3 {
+  const r: Vec3 = [p[0] - c.eye[0], p[1] - c.eye[1], p[2] - c.eye[2]];
+  return [
+    r[0] * c.x[0] + r[1] * c.x[1] + r[2] * c.x[2],
+    r[0] * c.y[0] + r[1] * c.y[1] + r[2] * c.y[2],
+    -(r[0] * c.z[0] + r[1] * c.z[1] + r[2] * c.z[2]),
+  ];
+}
 
 /** Samples the frame with a grid of rays and reports what the camera sees. */
 export function view(nodes: Nodes, aspect: number): View {
@@ -290,25 +324,82 @@ export function view(nodes: Nodes, aspect: number): View {
     }
   }
   const total = w * h;
-  const out: View = { seen: [], hidden: [], hiddenBy: {}, offscreen: [], background: empty / total };
-  list.forEach((t, k) => {
-    const f = front[k] as number;
-    const a = any[k] as number;
-    if (f > 0) out.seen.push({ id: t.id, cover: f / total, unhidden: f / a, box: box[k] as Seen['box'] });
-    else if (a > 0) {
-      out.hidden.push(t.id);
-      let most = -1;
+  const out: View = { seen: [], hidden: [], hiddenBy: {}, unseen: [], offscreen: [], background: empty / total };
+  const index = new Map(list.map((t, k) => [t.id, k]));
+  const tanH = cam.half * aspect;
+  /** Sorts a mesh that no ray of the grid hit into hidden, unseen or offscreen. */
+  const missed = (n: SceneNode, k: number | undefined): void => {
+    const model = multiply(worldMatrix(nodes, n.id), shapeMatrix(n));
+    const half = unitHalf(n);
+    // The centre of the mesh, then the corners of the box around it.
+    const points: Vec3[] = [toCamera(cam, transformPoint(model, [0, 0, 0]))];
+    for (let c = 0; c < 8; c++) {
+      points.push(toCamera(cam, transformPoint(model, [c & 1 ? half[0] : -half[0], c & 2 ? half[1] : -half[1], c & 4 ? half[2] : -half[2]])));
+    }
+    const corners = points.slice(1);
+    // Outside the frame when every corner is beyond the same side of the viewing volume.
+    const outside =
+      corners.every((p) => p[2] < cam.near) ||
+      corners.every((p) => p[2] > cam.far) ||
+      corners.every((p) => p[0] > p[2] * tanH) ||
+      corners.every((p) => p[0] < -p[2] * tanH) ||
+      corners.every((p) => p[1] > p[2] * cam.half) ||
+      corners.every((p) => p[1] < -p[2] * cam.half);
+    if (outside) {
+      out.offscreen.push(n.id);
+      return;
+    }
+    // More rays, at the points of the mesh that are in the frame. The mesh is hidden when one of
+    // them enters it behind another node: without that node it would be seen there. A ray that
+    // does not enter it (camera inside, plane from below) would not show it either way.
+    for (const p of points) {
+      if (k === undefined) break;
+      if (p[2] < cam.near || p[2] > cam.far || Math.abs(p[0]) > p[2] * tanH || Math.abs(p[1]) > p[2] * cam.half) continue;
+      const dir = rayDir(cam, aspect, (p[0] / (p[2] * tanH) + 1) / 2, (1 - p[1] / (p[2] * cam.half)) / 2);
+      const cast = (j: number): number => {
+        const t = list[j] as Target;
+        return hitUnit(t.type, local[j] as Vec3, transformDir(t.inverse, dir), cam.near);
+      };
+      let best = cast(k);
+      if (best > cam.far) continue;
       let by = -1;
-      for (const [j, n] of covered[k] as Map<number, number>) {
-        if (n > most) {
-          most = n;
+      for (let j = 0; j < list.length; j++) {
+        if (j === k) continue;
+        const hit = cast(j);
+        if (hit < best) {
+          best = hit;
           by = j;
         }
       }
-      if (by >= 0) out.hiddenBy[t.id] = (list[by] as Target).id;
+      if (by >= 0) {
+        out.hidden.push(n.id);
+        out.hiddenBy[n.id] = (list[by] as Target).id;
+        return;
+      }
     }
-    else out.offscreen.push(t.id);
-  });
+    out.unseen.push(n.id);
+  };
+  for (const n of nodes.values()) {
+    if (!(MESH_TYPES as readonly string[]).includes(n.type) || !isVisible(nodes, n.id)) continue;
+    // A mesh with a matrix that cannot be inverted is no target for rays and has no index.
+    const k = index.get(n.id);
+    const f = k === undefined ? 0 : (front[k] as number);
+    const a = k === undefined ? 0 : (any[k] as number);
+    if (k !== undefined && f > 0) out.seen.push({ id: n.id, cover: f / total, unhidden: f / a, box: box[k] as Seen['box'] });
+    else if (k !== undefined && a > 0) {
+      out.hidden.push(n.id);
+      let most = -1;
+      let by = -1;
+      for (const [j, count] of covered[k] as Map<number, number>) {
+        if (count > most) {
+          most = count;
+          by = j;
+        }
+      }
+      if (by >= 0) out.hiddenBy[n.id] = (list[by] as Target).id;
+    }
+    else missed(n, k);
+  }
   out.seen.sort((p, q) => q.cover - p.cover);
   return out;
 }

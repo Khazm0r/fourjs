@@ -1,16 +1,16 @@
 // WGSL for the forward pass. The byte layouts below are mirrored by the
 // offset constants in renderer.ts; change both together.
 //
-// Globals (group 0, binding 0), 288 bytes, every field is 16-byte aligned:
+// Globals (group 0, binding 0), 416 bytes, every field is 16-byte aligned:
 //     0  viewProj  mat4x4f
 //    64  camPos    vec4f   xyz = camera position in world space
 //    80  params    vec4f   x = ambient, y = light count, z = index of the light that casts
 //                            shadows or -1, w = world size of one shadow map texel
-//    96  lights    array<Light, 4>, stride 32
+//    96  lights    array<Light, 8>, stride 32
 //          +0  posDir  vec4f  sun: xyz = unit vector towards the light, w = 0
 //                             point: xyz = world position, w = 1
 //         +16  color   vec4f  rgb = linear colour * intensity
-//   224  shadowViewProj  mat4x4f  world to shadow map clip space
+//   352  shadowViewProj  mat4x4f  world to shadow map clip space
 // Binding 1 is the shadow map, binding 2 its comparison sampler.
 //
 // Object (group 1, binding 0, dynamic offset, 256-byte stride), 160 bytes:
@@ -19,7 +19,7 @@
 //   128  color     vec4f    rgb = linear base colour
 //   144  material  vec4f    x = metal, y = rough
 
-export const MAX_LIGHTS = 4;
+export const MAX_LIGHTS = 8;
 
 export const SHADER = /* wgsl */ `
 struct Light {
@@ -66,11 +66,16 @@ fn vs(@location(0) position: vec3f, @location(1) normal: vec3f) -> VsOut {
 // 1 where the shadow-casting sun reaches the point, 0 where something is in the way.
 // The lookup point is pushed off the surface along its normal so a surface does not
 // shadow itself; the 3x3 average softens the edge by about one texel.
+// The map is fitted to the solids only. A receiver further from the sun than the map
+// reaches (the ground behind them) is compared at the map's far end, so it is still shadowed.
+// The depth bias is one texel in world units, whatever depth range the map spans.
 fn shadow(worldPos: vec3f, n: vec3f) -> f32 {
   let p = worldPos + n * (globals.params.w * 2.0);
   let clip = globals.shadowViewProj * vec4f(p, 1.0);
+  let m = globals.shadowViewProj;
+  let bias = globals.params.w * length(vec3f(m[0].z, m[1].z, m[2].z));
   let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
-  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || clip.z < 0.0 || clip.z > 1.0) {
+  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || clip.z < 0.0) {
     return 1.0;
   }
   let texel = 1.0 / f32(textureDimensions(shadowMap).x);
@@ -78,7 +83,7 @@ fn shadow(worldPos: vec3f, n: vec3f) -> f32 {
   for (var y = -1; y <= 1; y++) {
     for (var x = -1; x <= 1; x++) {
       let at = uv + vec2f(f32(x), f32(y)) * texel;
-      sum += textureSampleCompareLevel(shadowMap, shadowSampler, at, clip.z - 0.0005);
+      sum += textureSampleCompareLevel(shadowMap, shadowSampler, at, min(clip.z, 1.0) - bias);
     }
   }
   return sum / 9.0;

@@ -5,8 +5,8 @@ declare global {
     /** Control surface for an agent driving the page. */
     four: {
       scene: Scene;
-      /** Runs a command batch and returns the plain-text reply. */
-      exec: (input: string) => string;
+      /** Runs a command batch and returns the plain-text reply; in live mode on the server, as a Promise. */
+      exec: (input: string) => string | Promise<string>;
       /** Renders and returns a PNG data URL. Throws when WebGPU is not available. */
       snapshot: () => string;
     };
@@ -32,10 +32,10 @@ function el<T extends HTMLElement>(id: string): T {
 
 const stage = el<HTMLDivElement>('stage');
 const canvas = el<HTMLCanvasElement>('canvas');
-/** The canvas shape, so `pick` and `view` answer for the image actually shown. */
 /** Seconds on the scene clock. In live mode it follows the server's clock. */
 let clockOffset = performance.now() / 1000;
 const now = (): number => performance.now() / 1000 - clockOffset;
+/** The canvas shape and the clock, so `pick` and `view` answer for the image actually shown. */
 const frame = (): { aspect: number; time: number } => ({
   aspect: canvas.clientHeight > 0 ? canvas.clientWidth / canvas.clientHeight : 16 / 9,
   time: now(),
@@ -64,7 +64,8 @@ function appendLines(parent: HTMLElement, text: string, kind: 'in' | 'out'): voi
   }
 }
 
-function show(source: string, reply: string): void {  const block = document.createElement('div');
+function show(source: string, reply: string): void {
+  const block = document.createElement('div');
   block.className = 'entry-block';
   appendLines(block, source, 'in');
   if (reply !== '') appendLines(block, reply, 'out');
@@ -84,26 +85,37 @@ function run(source: string): void {
     show(source, reply);
     return;
   }
-  fetch(`${live}/exec?aspect=${frame().aspect.toFixed(4)}`, { method: 'POST', body: source })
-    .then((r) => r.text())
-    .then(
-      (reply) => show(source, reply),
-      () => show(source, 'err server not reachable'),
-    );
+  send(source).then((reply) => show(source, reply));
 }
 
-/** Makes the local scene equal to the server's, given its `get` lines. */
-function mirror(lines: string[]): void {
-  const theirs = new Scene();
-  exec(theirs, lines.join('\n'));
-  const changes = diffNodes(scene.nodes, theirs.nodes);
-  if (changes.length > 0) exec(scene, changes.join('\n'));
+/** Runs a batch on the server in live mode and resolves to its reply. */
+function send(source: string): Promise<string> {
+  return fetch(`${live}/exec?aspect=${frame().aspect.toFixed(4)}`, { method: 'POST', body: source }).then(
+    (r) => r.text(),
+    () => 'err server not reachable',
+  );
 }
+
+/**
+ * Makes the local scene equal to the server's, given its `get` lines. Everything is removed
+ * and added again in one batch, so the nodes also come in the server's order, which decides
+ * the active camera and the sun that casts shadows. Lines that do not replay change nothing.
+ */
+function mirror(lines: string[]): void {
+  const top = [...scene.nodes.values()].filter((n) => n.type !== 'scene' && n.props['parent'] === undefined).map((n) => n.id);
+  const ours = scene.nodes.get('scene');
+  const reset = ours ? diffNodes(new Map([['scene', ours]]), new Scene().nodes) : [];
+  const batch = [...(top.length > 0 ? [`-${top.join(',')}`] : []), ...reset, ...lines];
+  if (batch.length > 0) exec(scene, batch.join('\n'));
+}
+
+/** The server's revision in live mode, once it has sent one. */
+let serverRev: number | undefined;
 
 function updateStatus(): void {
   // `scene` always exists and is not counted, matching `ls`.
   const count = Math.max(0, scene.nodes.size - (scene.nodes.has('scene') ? 1 : 0));
-  statusLine.textContent = `r${scene.rev} · ${count} node${count === 1 ? '' : 's'}`;
+  statusLine.textContent = `r${serverRev ?? scene.rev} · ${count} node${count === 1 ? '' : 's'}`;
 }
 
 function submit(): void {
@@ -130,7 +142,7 @@ scene.onChange(updateStatus);
 
 window.four = {
   scene,
-  exec: (s: string) => exec(scene, s, frame()),
+  exec: (s: string) => (live === undefined ? exec(scene, s, frame()) : send(s)),
   snapshot: () => {
     if (!renderer) throw new Error('WebGPU not available');
     return renderer.snapshot();
@@ -141,12 +153,26 @@ if (live === undefined) {
   run(STARTER);
 } else {
   const events = new EventSource(`${live}/events?aspect=${frame().aspect.toFixed(4)}`);
+  // The stream reconnects with the address built at page load, so say the present shape each time it opens.
+  events.onopen = () => {
+    fetch(`${live}/frame?aspect=${frame().aspect.toFixed(4)}`, { method: 'POST' }).catch(() => undefined);
+  };
   events.onmessage = (e) => {
-    const msg = JSON.parse(String(e.data)) as { t: number; lines: string[] };
+    const msg = JSON.parse(String(e.data)) as { t: number; rev: number; lines: string[] };
     clockOffset = performance.now() / 1000 - msg.t;
+    serverRev = msg.rev;
     mirror(msg.lines);
+    updateStatus();
   };
   show('live', `mirroring ${live === '' ? location.origin : live}`);
+  // The server answers `pick`, `view` and `shot` for the shape it was last told, so it is told again once a resize settles.
+  let settle: ReturnType<typeof setTimeout> | undefined;
+  window.addEventListener('resize', () => {
+    clearTimeout(settle);
+    settle = setTimeout(() => {
+      fetch(`${live}/frame?aspect=${frame().aspect.toFixed(4)}`, { method: 'POST' }).catch(() => undefined);
+    }, 250);
+  });
 }
 updateStatus();
 

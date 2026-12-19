@@ -95,14 +95,23 @@ export function ortho(left: number, right: number, bottom: number, top: number, 
   return m;
 }
 
-/** View matrix with up = +Y. Looking straight down puts -Z at the top of the screen, straight up puts +Z there. */
-export function lookAt(eye: Vec3, target: Vec3): Mat4 {
+/**
+ * Camera axes for an eye looking at a target with up = +Y: unit vectors right (x), up (y)
+ * and backward (z, from the target to the eye). Looking straight down puts -Z at the top
+ * of the screen, straight up puts +Z there. An eye on its target looks along -Z.
+ */
+export function cameraAxes(eye: Vec3, target: Vec3): { x: Vec3; y: Vec3; z: Vec3 } {
   let z: Vec3 = [eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]];
   z = Math.hypot(z[0], z[1], z[2]) < 1e-12 ? [0, 0, 1] : normalize(z);
   let x = cross([0, 1, 0], z);
   if (Math.hypot(x[0], x[1], x[2]) < 1e-6) x = cross([0, 0, z[1] > 0 ? -1 : 1], z);
   x = normalize(x);
-  const y = cross(z, x);
+  return { x, y: cross(z, x), z };
+}
+
+/** View matrix with the axes of `cameraAxes`. */
+export function lookAt(eye: Vec3, target: Vec3): Mat4 {
+  const { x, y, z } = cameraAxes(eye, target);
   const m = new Float32Array(16);
   m[0] = x[0];
   m[4] = x[1];
@@ -118,6 +127,15 @@ export function lookAt(eye: Vec3, target: Vec3): Mat4 {
   m[14] = -dot(z, eye);
   m[15] = 1;
   return m;
+}
+
+/** True when the matrix mirrors (negative determinant of its upper 3x3), which reverses triangle winding. */
+export function isMirrored(m: Mat4): boolean {
+  const det =
+    m[0]! * (m[5]! * m[10]! - m[6]! * m[9]!) +
+    m[1]! * (m[6]! * m[8]! - m[4]! * m[10]!) +
+    m[2]! * (m[4]! * m[9]! - m[5]! * m[8]!);
+  return det < 0;
 }
 
 export function invert(m: Mat4): Mat4 | null {

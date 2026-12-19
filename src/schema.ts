@@ -10,7 +10,7 @@ function transform(): Record<string, PropSpec> {
   return {
     pos: { kind: 'vec3', def: vec(0, 0, 0), doc: 'position, metres' },
     rot: { kind: 'vec3', def: vec(0, 0, 0), doc: 'Euler XYZ, degrees' },
-    scale: { kind: 'vec3', def: vec(1, 1, 1), doc: 'scale factor' },
+    scale: { kind: 'vec3', def: vec(1, 1, 1), nonzero: true, doc: 'scale factor' },
     parent: { kind: 'ref', def: undefined, doc: 'parent node id' },
     visible: { kind: 'bool', def: true, doc: 'hides descendants too' },
   };
@@ -118,9 +118,9 @@ export const TYPE_NOTES: Readonly<Record<NodeType, string>> = Object.freeze({
   wedge: 'ramp inside size, full height on the rise side, floor level opposite',
   prism: 'gable inside size: full width at the bottom, ridge on top along that axis',
   group: 'moves its children',
-  light: 'dir is where a sun shines to; the first sun with shadow=1 casts shadows',
-  camera: 'fit=all|id moves it to frame that (all skips planes), keeping its direction',
-  anim: 'drives target.prop from..to; the stored scene is not changed',
+  light: 'dir is where a sun shines to; the first sun with shadow=1 casts shadows; at most 8 lights',
+  camera: 'fit=all|id moves it to frame that (all skips planes and invisible meshes), keeping its direction',
+  anim: 'drives target.prop from..to, both legal values of it; the stored scene is not changed',
   scene: 'set only',
 });
 
@@ -172,7 +172,9 @@ function parseNum(raw: unknown, key: string): number {
   return round4(n);
 }
 
-function checkRange(spec: PropSpec, n: number, key: string): void {
+/** Throws when `n` is outside what the spec allows. `key` names the prop in the message. */
+export function checkRange(spec: PropSpec, n: number, key: string): void {
+  if (spec.nonzero === true && n === 0) throw new Error(`${key} must not be 0`);
   const { min, max } = spec;
   const below = min !== undefined && (n < min || (spec.minExclusive === true && n === min));
   const above = max !== undefined && n > max;
@@ -186,6 +188,17 @@ function checkRange(spec: PropSpec, n: number, key: string): void {
   throw new Error(`${key} must be <= ${formatNum(max ?? 0)}`);
 }
 
+/**
+ * Throws when a non-zero input was rounded to a 0 the spec does not allow: the range message
+ * would name the rule and hide the cause. `n` is `raw` as parsed.
+ */
+export function checkStep(spec: PropSpec, raw: unknown, n: number, key: string): void {
+  if (n !== 0 || Number(raw) === 0) return;
+  if (spec.nonzero === true || (spec.min === 0 && spec.minExclusive === true)) {
+    throw new Error(`${key}=${show(raw).trim()} is below the smallest step .0001`);
+  }
+}
+
 function coerceVec(spec: PropSpec, raw: Raw, key: string, len: number): readonly number[] {
   let parts: readonly unknown[];
   if (typeof raw === 'string') parts = raw.split(',');
@@ -197,6 +210,7 @@ function coerceVec(spec: PropSpec, raw: Raw, key: string, len: number): readonly
   if (nums.length === 1 && first !== undefined) out = new Array<number>(len).fill(first);
   else if (nums.length === len) out = nums;
   else throw new Error(`${key} needs ${len} numbers, got ${nums.length}`);
+  nums.forEach((n, i) => checkStep(spec, parts[i], n, key));
   for (const n of out) checkRange(spec, n, key);
   return out;
 }
@@ -252,6 +266,7 @@ export function coerce(spec: PropSpec, raw: Raw, key: string): Value {
   switch (spec.kind) {
     case 'num': {
       const n = parseNum(raw, key);
+      checkStep(spec, raw, n, key);
       checkRange(spec, n, key);
       return n;
     }
@@ -275,7 +290,8 @@ export function coerce(spec: PropSpec, raw: Raw, key: string): Value {
       if (typeof raw === 'string' && raw !== '') return raw;
       throw new Error(`bad id '${show(raw)}' for ${key}`);
     case 'path':
-      if (typeof raw === 'string' && /^[a-z]+(\.[xyz])?$/.test(raw)) return raw;
+      // `none` is the word that clears a path, so it cannot be the name of a prop in one.
+      if (typeof raw === 'string' && /^(?!none\.)[a-z]+(\.[xyz])?$/.test(raw)) return raw;
       throw new Error(`bad ${key} '${show(raw)}'; use a prop name such as rot.y or r`);
   }
 }

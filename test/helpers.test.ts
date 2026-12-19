@@ -98,7 +98,7 @@ describe('copying a group', () => {
 
   it('refuses when a child name is taken', () => {
     const s = scene('+a group; +a/b box; +a2_b sphere');
-    expect(exec(s, '+a2 ^a')).toBe("err L1 'a2_b' already exists");
+    expect(exec(s, '+a2 ^a')).toBe("err L1 cannot copy 'a': its child 'b' would become 'a2_b', which exists; rename one");
     expect(s.rev).toBe(1);
   });
 });

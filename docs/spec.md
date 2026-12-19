@@ -11,6 +11,8 @@ Conventions: right-handed, Y up, metres, angles in degrees, Euler order XYZ.
 
 A scene is a flat map `id -> node`. A node has an `id`, a `type` and `props`.
 Only props that differ from the default are stored. Ids match `[A-Za-z_][A-Za-z0-9_-]*`.
+The words `none`, `all` and `now` cannot be ids (`'none' is a reserved word`). Ids are flat:
+a child is named by its own id, never by `parent/id`.
 The node `scene` (type `scene`) always exists, cannot be added, removed or parented.
 
 ### Types and props (`key` kind = default)
@@ -18,7 +20,7 @@ The node `scene` (type `scene`) always exists, cannot be added, removed or paren
 Transform props, on box, sphere, cylinder, plane, cone, wedge, prism, group:
 - `pos` vec3 = 0,0,0
 - `rot` vec3 = 0,0,0 (Euler XYZ, degrees)
-- `scale` vec3 = 1,1,1
+- `scale` vec3 = 1,1,1 (no component may be 0: `scale must not be 0`)
 - `parent` ref = none (any node type except `scene`)
 - `visible` bool = 1 (hides descendants too)
 
@@ -42,10 +44,15 @@ Per type:
   (direction a sun shines in), `color` color = #fff, `intensity` num = 1 (>= 0),
   `parent` ref, `visible` bool = 1, `shadow` bool = 1. The first visible sun with
   `shadow=1` casts shadows; other suns and point lights do not. The built-in sun does.
+  A scene holds at most 8 light nodes; a ninth is the error `at most 8 lights`.
 - `camera`: `pos` vec3 = 4,3,6, `target` vec3 = 0,0,0, `fov` num = 50 (1..179, vertical),
   `near` num = .1 (> 0), `far` num = 1000 (> 0), `parent` ref
-- `anim`: drives one number of another node over time. `target` ref = none, `prop` path = none
-  (a num prop such as `r`, or one component such as `rot.y`), `from` num = 0, `to` num = 1,
+- `anim`: drives one number of another node over time. `target` ref = none (a mesh, group,
+  light or camera: `target must be a mesh, group, light or camera, 'm' is an anim`), `prop` path = none
+  (a num prop such as `r`, or one component such as `rot.y`), `from` num = 0, `to` num = 1
+  (both must be values the driven prop accepts: `from=0: r must be > 0`, `to=2: metal=2 out of range 0..1`;
+  so driving `r`, `h`, `size.*`, `scale.*` or `fov` needs an explicit `from`; for a prop that must
+  not be 0, `scale.*`, both need the same sign: `scale.x from -1 to 1 passes through 0`),
   `dur` num = 1 (> 0, seconds for one pass), `delay` num = 0 (>= 0), `loop` enum
   repeat|once|pingpong = repeat, `ease` enum linear|in|out|inout = linear.
   The stored scene never changes: `get`, `ls` and `diff` show it as written. The renderer,
@@ -65,23 +72,39 @@ show up in `get`:
 
 - `xz=x,z` on a mesh or group: sets `pos.x` and `pos.z` and leaves the height alone.
 - `bottom=y` on a mesh: sets `pos.y` so its underside rests at height `y`. Uses the size and
-  scale given in the same line and ignores rotation.
-- `on=id` on a mesh: like `bottom`, at the top of mesh `id`, wherever in the tree both are. A node
-  with no position of its own (no `pos`, no `xz`) is also centred on `id`.
-- `fit=all` or `fit=id` on a camera: moves `pos` and `target` so the bounding sphere of
-  everything, or of `id` and what is below it, fills the frame with a small margin. `all` leaves
-  out planes, so a wide ground does not push the camera away. The viewing direction is kept.
+  scale given in the same line (as they are at second 0) and ignores rotation.
+- `on=id` on a mesh: moves it so that its world-space underside touches the world-space top of
+  mesh `id` alone (not of what is below `id`), wherever in the tree both are and however their
+  parents are rotated, scaled or mirrored; the mesh's own rotation counts. A line that itself
+  gives neither `pos` (or a component of it) nor `xz` also centres the mesh on `id`, in add
+  lines, set lines and copies alike. Resting on an own descendant is an error
+  (`'a' cannot rest on its own descendant 'b'`); resting on an ancestor is allowed.
+- `fit=all` or `fit=id` on a camera: moves `pos` and `target` so the bounds of
+  everything, or of `id` and what is below it, fill the frame with a small margin. `all` leaves
+  out planes, so a wide ground does not push the camera away (planes are used only when there is
+  nothing else), and invisible meshes. The viewing direction is kept. For a camera with a
+  parent, `pos` and `target` are stored in the parent's space. If the farthest corner of the
+  fitted content, measured along the viewing direction, lies beyond `far`, `far` is raised to
+  twice that distance.
   The frame's shape comes from the host (`exec(scene, input, { aspect })`), 16:9 by default.
+
+`bottom`, `on` and `fit` measure the scene as it is at second 0, which is what `view`, `bounds`
+and `pick` answer for. A helper is an error, and writes nothing, when an anim drives a number
+it would write (`bottom`, `on`: `pos.y`; `on` when it centres: also `pos.x`, `pos.z`; `xz`: `pos.x`,
+`pos.z`; `fit`: `pos.*`, `target.*`): `pos.y of 'b' is driven by anim 'k'; remove it or set from/to`.
 
 ### Values
 
-- num: `2`, `-1.5`, `.5`
+- num: `2`, `-1.5`, `.5`. Rounded to 4 decimals. A non-zero input that rounds to 0 where 0 is not
+  allowed answers `r=2e-6 is below the smallest step .0001` (`scale=.00001 ...` for a component
+  of a vector, `scale.x=.00001 ...` for one set alone).
 - vec: `1,2,3`. A single number fills every component: `size=2` means `2,2,2`.
 - A component can be set alone: `pos.y=2` (`x`,`y`,`z` for vec3; `x`,`y` for vec2).
 - color: `#rgb`, `#rrggbb`, or a name: red green blue white black gray yellow orange
   purple cyan magenta brown pink. Stored as hex, lowercase.
 - bool: `1` `0` `true` `false` `on` `off`
-- ref: a node id. `none` clears it.
+- ref: a node id. `none` clears it. A path (`prop` of an anim) is cleared by `none` too,
+  as the bare word only: `prop=none.x` is `bad prop 'none.x'; use a prop name such as rot.y or r`.
 
 ### Canonical output format (`formatValue`)
 
@@ -100,16 +123,29 @@ Edits:
 - `+id type [key=value ...]`   add a node
 - `+parent/id type ...`        add a node as a child, same as `parent=parent`
 - `+id ^src [key=value ...]`   add a copy of node `src` (type and props), then apply the given props.
-                               Children of `src` are copied too, as `id_child`, and so are the anims that drive them.
-- `+id key=value ...`          no type: copy the previous `+` line of this batch, then apply the props
+                               Children of `src` are copied too, as `id_child`; a child id that starts with
+                               `src_` gets that prefix replaced (`src_x` -> `id_x`), so copies of copies do not
+                               pile up prefixes. The anims that drive the copied nodes are copied once and drive
+                               the copies; a copied anim whose target is below it drives the copied target
+                               unless the line gives `target`. Two copied nodes that would get the
+                               same id, or one that would get the id of an existing node, are an error
+                               (see the error list).
+- `+id key=value ...`          no type: copy the node the previous `+` line of this batch made and repeat that
+                               line's `bottom`, `on` and `xz` unless this line places itself (`xz` is dropped by
+                               `xz`, `pos`, `pos.x`, `pos.z`, `on`; `bottom` and `on` by `bottom`, `on`, `pos`,
+                               `pos.y`), then apply the props. A repeated `on` keeps the position its line gave,
+                               so the copy rests where the original rested.
 - `=id[,id...] key=value ...`  set props on one or more nodes
 - `-id[,id...]`                remove nodes, their descendants too. A removed camera clears `scene.cam`.
+                               Naming a node that an earlier id or line of the batch already removed (such as a
+                               descendant) is not an error.
 
 Queries (never change the scene):
 - `ls`               one line: `id:type` per node, `id:type@parent` for children. `scene` is not listed.
 - `get [id ...]`     nodes as replayable edit lines; all nodes when no id is given
 - `bounds [id ...]`  world-space box of each id including descendants; without ids every mesh
-                     except planes (all of them if there are only planes), like `fit=all`
+                     except planes, wherever they are in the tree (all meshes if there are only
+                     planes). The box is exact for every shape under any rotation.
 - `pick u,v`         the node under a point of the frame; `u`,`v` are 0..1 from the top left
 - `view [id ...]`    what the active camera sees, sampled with a grid of rays; with ids only
                      those nodes and what is below them, without the `bg` line
@@ -121,14 +157,23 @@ Queries (never change the scene):
                      for every type in one reply
 
 History (must be the only line of a batch):
-- `undo [n]`, `redo [n]`
+- `undo [n]`, `redo [n]`. A count larger than the history moves as far as possible.
 
 ### Batch semantics
 
 - All edits of a batch are applied atomically. If any edit line fails, nothing changes.
 - A query line that fails (unknown id, bad argument) only fails itself: its `err` line is
   printed first, the edits still apply and the other queries still answer.
-- Every problem in the batch is reported, not just the first one. Several bad props on one line are joined with ` | `.
+- Every problem in the batch is reported, not just the first one. Several problems of one line
+  (tokens that are not `key=value`, bad props) are joined with ` | ` in one `err` line. On a line
+  with several ids a problem they all share is printed once and the others are prefixed `id: `
+  unless the message already names the id:
+  `err L2 expected key=value, got 'size' | a: unknown prop 'colr' on box; did you mean 'color'? | no node 'b'`.
+- When a `+` line fails for any reason, later `no node '<that id>'` problems of the batch (in
+  edits and queries, also for nodes whose `+` line failed only because of it) are not printed;
+  the other problems of those lines are.
+- Unknown ids in query lines are reported also when an edit of the batch fails; they are then
+  checked against the scene before the batch plus the ids the batch's `+` lines add.
 - A batch with at least one edit creates exactly one new revision.
 - Queries in a batch see the scene after all edits of that batch.
 - Revisions identify states. A new scene is `r0`. `undo` returns to the earlier
@@ -140,24 +185,39 @@ Plain text, one item per line, no decoration.
 
 - Edits succeeded: query output lines first (in input order), then `ok r<rev>`.
 - Only queries: just the query output.
-- A failed edit: one line per problem in the batch, `err L<line> <message>`, where `<line>` is
+- A failed edit: one line per failing statement, `err L<line> <message>` (its problems joined with ` | `), where `<line>` is
   the 1-based index of the statement in the batch (blank statements do not count). Nothing else.
-- `undo` / `redo`: `ok r<rev>`, or `err L1 nothing to undo` / `err L1 nothing to redo`.
+- `undo` / `redo`: `ok r<rev>`, or `err L1 nothing to undo` / `err L1 nothing to redo` when
+  nothing at all is available.
 
 Query output formats:
 - `ls` -> `floor:plane car:group body:box@car`  (insertion order; `empty` when there are no nodes)
-- `get` -> one line per node `+id type key=value ...`, keys in schema order, parents before
-  their children, a child printed as `+parent/id type ...` without a `parent` key; then `=scene key=value ...` last, only if `scene` has non-default props.
-  `get` on an unchanged new scene prints `empty`.
+- `get` -> one line per node `+id type key=value ...`, keys in schema order, a child printed as
+  `+parent/id type ...` without a `parent` key. Without ids the nodes come in insertion order, so
+  a replay keeps the active camera and the shadow sun; with ids in the given order, parents
+  before their children. A node whose parent is printed later is printed without the parent
+  path, and an anim whose target is printed later (or is below the anim) without `target`; one
+  `=id parent=.. target=..` line for each follows the `+` lines. `=scene key=value ...` comes last,
+  only if `scene` has non-default props. `get` prints `empty` when there is nothing to print
+  (a new scene, or `get scene` without scene props).
 - `bounds a` -> `a min=x,y,z max=x,y,z` (always three components, never collapsed).
   A node with no geometry below it prints `a empty`. Without ids the label is `scene`.
 - `diff 3` -> `-id` lines, then `+id ...` lines, then `=id key=value` lines holding only
   changed keys (a key reset to its default prints the default). `same` when nothing differs.
+  Added nodes come in the scene's order. An added node whose parent is added after it is
+  printed without the parent path, an added anim whose target is added after it without
+  `target`; a `=id parent=.. target=..` line follows the `+` lines.
 - `pick .5,.5` -> `ball d=7.21 at=.3,.62,1.9` (distance from the camera, world position of the hit), or `none`.
 - `view` -> one line per node the camera sees, largest first: `id cover% x=from:to y=from:to`,
   where cover is the share of the frame and x/y the frame box (0..1 from the top left) of the
   visible part. ` vis=60%` is appended when other nodes hide part of it. Then `hidden a<w b<w`
-  (in the frame but fully covered, each with the node that covers most of it), `offscreen c d` (not in the frame), and `bg 40%`.
+  (in the frame but fully covered, each with the node that covers most of it; only a node that
+  would be seen on some ray if `w` were not there), `unseen e f` (in the frame but hit by no ray
+  even with nothing in front: too small or thin, a plane seen from below, or the camera is
+  inside it), `offscreen c d` (its bounds lie outside the frame or behind the camera),
+  and `bg 40%`. An invisible node (`visible=0` on it or an ancestor) is not listed, except as
+  `offscreen` when asked for by id. With ids the reply is never empty: an id with no mesh at or
+  below it (a group without meshes, a light, a camera, `scene`) prints `<id> nothing to see`.
   The frame's aspect ratio comes from the host (`exec(scene, input, { aspect })`), 16:9 by default.
   Both commands run on the CPU against the exact primitives, so they need no GPU.
 - `rev` -> `r5`
@@ -170,7 +230,20 @@ Error messages are short and name the fix where one exists:
 - `unknown type 'bx'; did you mean 'box'?`
 - `unknown prop 'colour' on box; did you mean 'color'?`
 - `no node 'wheel3'; did you mean 'wheel2'?`
+- `no node 'h1/roof'; ids are flat, use 'roof'` (edit and query lines alike)
+- `'none' is a reserved word`
+- `at most 8 lights`
+- `scale must not be 0`
+- `scale=.00001 is below the smallest step .0001`
+- `scale.x from -1 to 1 passes through 0`
+- `pos.y of 'b' is driven by anim 'k'; remove it or set from/to`
+- `bad prop 'none.x'; use a prop name such as rot.y or r`
+- `'a' cannot rest on its own descendant 'b'`
+- `cannot fit inside 'rig': its scale is zero`
 - `'car' already exists`
+- `cannot copy 'g': 'b' and 'g_b' would both become 'h_b'; rename one`
+- `cannot copy 'g': its child 'b' would become 'h_b', which exists; rename one` (`its anim 'k'` for
+  an anim that is copied along)
 - `rough=2 out of range 0..1`
 - `size must be > 0`
 - `bad number 'abc' for r`
@@ -186,7 +259,7 @@ Error messages are short and name the fix where one exists:
 ## 3. Module contracts
 
 All modules are ES modules in `src/`, import with explicit `.ts`-less relative paths
-(`./schema`). Shared types live in `src/types.ts` and must not be changed.
+(`./schema`). Shared types live in `src/types.ts`.
 
 ### `src/math.ts`
 
@@ -198,7 +271,9 @@ export function multiply(a: Mat4, b: Mat4): Mat4;                    // a * b
 export function compose(pos: Vec3, rotDeg: Vec3, scale: Vec3): Mat4; // T * R(XYZ) * S
 export function scaling(s: Vec3): Mat4;
 export function perspective(fovYDeg: number, aspect: number, near: number, far: number): Mat4; // WebGPU depth 0..1, looks down -Z
+export function cameraAxes(eye: Vec3, target: Vec3): { x: Vec3; y: Vec3; z: Vec3 }; // right, up, backward: the one camera basis, used by lookAt, look.ts and fit
 export function lookAt(eye: Vec3, target: Vec3): Mat4;               // view matrix, up = +Y, safe when looking along Y
+export function isMirrored(m: Mat4): boolean;                        // negative determinant of the upper 3x3
 export function invert(m: Mat4): Mat4 | null;
 export function normalMatrix(m: Mat4): Mat4;                         // inverse transpose, identity if singular
 export function transformPoint(m: Mat4, p: Vec3): Vec3;
@@ -222,6 +297,8 @@ export const TYPES: Record<NodeType, Readonly<Record<string, PropSpec>>>;  // ke
 export const MESH_TYPES: readonly MeshType[];
 export const COLOR_NAMES: Readonly<Record<string, string>>;                 // name -> '#rrggbb'
 export function coerce(spec: PropSpec, raw: Raw, key: string): Value;       // throws Error(message) as in the list above
+export function checkRange(spec: PropSpec, n: number, key: string): void;   // the range part of coerce, also used for an anim's from and to
+export function checkStep(spec: PropSpec, raw: unknown, n: number, key: string): void; // throws when a non-zero `raw` was rounded to an `n` of 0 that the spec forbids
 export function formatNum(n: number): string;
 export function formatValue(v: Value): string;
 export function formatDefault(spec: PropSpec): string;                      // 'none' for refs
@@ -231,7 +308,8 @@ export function resolve(node: SceneNode): Record<string, Value>;            // d
 export function colorToLinear(hex: string): [number, number, number];       // sRGB hex -> linear 0..1
 ```
 `coerce` for 'ref' returns the id string unchanged (existence is checked by the scene);
-the literal `none` is handled by the scene, not by `coerce`.
+the literal `none` is handled by the scene, not by `coerce`. `PropSpec` has the optional field
+`nonzero` (0 is not allowed), set on `scale`.
 
 ### `src/query.ts`
 
@@ -239,8 +317,11 @@ the literal `none` is handled by the scene, not by `coerce`.
 export function shapeScale(node: SceneNode): Vec3;   // scale that turns the unit geometry into this mesh: box size; sphere r,r,r; cylinder r,h,r; plane size.x,1,size.y
 export function worldMatrix(nodes: Nodes, id: string): Mat4;   // parent chain of compose(pos, rot, scale); lights and cameras contribute identity, `scene` too
 export function isVisible(nodes: Nodes, id: string): boolean;  // node and all ancestors visible
-export function bounds(nodes: Nodes, ids: readonly string[]): Bounds | null;  // union over ids and their descendants, mesh nodes only, hidden ones included; [] means every node
+export function bounds(nodes: Nodes, ids: readonly string[], withDescendants?: boolean): Bounds | null;  // exact union over ids and (unless withDescendants is false) their descendants, mesh nodes only, hidden ones included; [] means every node
 export function childrenOf(nodes: Nodes, id: string): string[];
+export function shapeMatrix(node: SceneNode): Mat4;  // scaling(shapeScale), with the turn a wedge's rise or a prism's ridge asks for
+export function solidIds(nodes: Nodes): string[];    // every mesh that is not a plane
+export function unitHalf(node: SceneNode): Vec3;     // half extents of the unit geometry
 ```
 
 ### `src/scene.ts`
@@ -251,7 +332,7 @@ export class Scene {
   readonly nodes: Nodes;                       // current state (getter)
   readonly rev: number;                        // getter, starts at 0
   apply(ops: readonly Op[]): ApplyResult;      // atomic; an empty batch returns ok with the current rev and no new revision
-  undo(n?: number): ApplyResult;               // errors use index 0
+  undo(n?: number): ApplyResult;               // errors use index 0; n beyond the history moves as far as possible
   redo(n?: number): ApplyResult;
   at(rev: number): Nodes | undefined;          // state of a known revision
   onChange(listener: () => void): () => void;  // fires after every state change; returns unsubscribe
@@ -276,6 +357,10 @@ export function activeCamera(nodes: Nodes): Camera;                             
 export function pick(nodes: Nodes, aspect: number, u: number, v: number): Hit | null;
 export function view(nodes: Nodes, aspect: number): View;
 ```
+`View` holds `seen`, `hidden` (with `hiddenBy`), `unseen`, `offscreen` and `background` as in the
+`view` reply; invisible meshes are in none of the lists. A solid is only hit from outside, for
+every shape including the cone. A mesh no ray of the grid hit is `hidden` only when a ray at
+its centre or at a corner of its box enters it and another node is nearer on that ray.
 
 ### `src/anim.ts`
 
@@ -290,7 +375,9 @@ export function hasAnimations(nodes: Nodes): boolean;
 export function renderImage(nodes: Nodes, width: number, height: number, samples?: number): Image; // RGB bytes, rows from the top
 ```
 A CPU ray caster over the exact primitives with the lighting of `render/shader.ts`.
-The two must be changed together.
+The two must be changed together. Both use at most 8 lights (`MAX_LIGHTS` in `render/shader.ts`),
+and the shadow sun is the first visible sun with `shadow=1` among them. Shadows have no fixed
+lengths: a blocker counts at any distance, and the surface offset scales with the coordinates.
 
 ### `src/render/renderer.ts`
 
@@ -301,9 +388,27 @@ export class Renderer {
   snapshot(): string;      // renders and returns a PNG data URL
   destroy(): void;
 }
+export function shadowFit(nodes: Nodes): { centre: Vec3; r: number } | null; // sphere the shadow map covers: the visible solids, padded 5%; the planes only when there is nothing else
+export function shadowProjection(fit: { centre: Vec3; r: number }, towardsSun: Vec3, casters: Bounds | null): { viewProj: Mat4; texel: number };
+// shadow map matrix for a sun: width and height cover the fit sphere; the depth range starts far enough towards the sun
+// to hold `casters`, the bounds of all visible meshes (at most 500 r), and ends at the far side of the sphere; texel = 2r/2048
+export const GLOBALS_BYTES: number;  // size of the Globals uniform: 416 with 8 lights, shadowViewProj at byte 352
 ```
+So a plane above the solids (a roof) casts a shadow as in the CPU renderer; a plane beside the
+fitted region casts nothing onto it. The shader's depth bias is one texel in world units.
+A mesh whose matrix mirrors it (negative determinant) is drawn with a second pipeline whose
+front face is clockwise, so it looks the same as in the CPU renderer.
 The renderer redraws on scene changes (coalesced with requestAnimationFrame) and on canvas resize.
 
 ### `src/index.ts`
 
-Re-exports `Scene`, `exec`, `Renderer`, the query functions and the shared types.
+Re-exports `Scene`, `exec`, `Renderer`, the query functions (with `shapeMatrix`, `solidIds` and
+`unitHalf`), `cameraAxes` and `isMirrored` from `math.ts`, and the shared types.
+
+### `mcp/server.ts`
+
+The viewer port answers `GET /events?aspect=<n>` (scene stream), `POST /exec?aspect=<n>` (a
+batch from the viewer's console), `POST /frame?aspect=<n>` (the viewer's canvas shape, sent
+about 250 ms after a window resize: 204, or 400 without a positive number) and serves `/`,
+`/index.html` and files directly under `/assets/` ending in .js .css .map .svg .png .woff2;
+everything else is 404. All paths check Host and Origin; the aspect is clamped to 1:4 .. 4:1.

@@ -2,17 +2,31 @@
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { build } from 'esbuild';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
-const PORT = 45173;
-const base = `http://127.0.0.1:${PORT}`;
-let dir: string;
+let base: string;
+let dir: string | undefined;
 let sceneFile: string;
 let client: Client;
+let transport: StdioClientTransport | undefined;
+
+/** A port nothing listens on, chosen by the operating system. */
+function freePort(): Promise<number> {
+  return new Promise((done, fail) => {
+    const probe = createServer();
+    probe.on('error', fail);
+    probe.listen(0, '127.0.0.1', () => {
+      const { port } = probe.address() as AddressInfo;
+      probe.close(() => done(port));
+    });
+  });
+}
 
 function text(result: unknown): string {
   const content = (result as { content: { type: string; text: string }[] }).content;
@@ -25,19 +39,24 @@ async function call(commands: string): Promise<{ text: string; isError: boolean 
 }
 
 beforeAll(async () => {
+  const port = await freePort();
+  base = `http://127.0.0.1:${port}`;
   dir = mkdtempSync(join(tmpdir(), 'fourjs-mcp-'));
   sceneFile = join(dir, 'scene.four');
   const outfile = join(dir, 'mcp', 'server.cjs');
   await build({ entryPoints: ['mcp/server.ts'], bundle: true, platform: 'node', format: 'cjs', outfile, logLevel: 'silent' });
   client = new Client({ name: 'test', version: '0' });
-  await client.connect(
-    new StdioClientTransport({ command: process.execPath, args: [outfile, '--port', String(PORT), '--file', sceneFile], stderr: 'ignore' }),
-  );
+  transport = new StdioClientTransport({ command: process.execPath, args: [outfile, '--port', String(port), '--file', sceneFile], stderr: 'ignore' });
+  await client.connect(transport);
 }, 30_000);
 
 afterAll(async () => {
-  await client?.close();
-  rmSync(dir, { recursive: true, force: true });
+  // Closing the transport ends the server process, also when the handshake never finished.
+  try {
+    await transport?.close();
+  } finally {
+    if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 describe('MCP server', () => {

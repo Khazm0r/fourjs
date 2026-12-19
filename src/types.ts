@@ -20,6 +20,8 @@ export interface PropSpec {
   max?: number;
   /** When true, `min` itself is not allowed (for sizes and radii that must be > 0). */
   minExclusive?: boolean;
+  /** When true, 0 is not allowed (a scale of 0 leaves nothing to draw or to invert). */
+  nonzero?: boolean;
   /** Allowed values for 'enum'. */
   values?: readonly string[];
   /** For 'ref': the node type the target must have. Omitted means any type. */

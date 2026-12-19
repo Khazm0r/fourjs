@@ -80,7 +80,7 @@ describe('anim in the language', () => {
   });
 
   it('checks again when the target changes', () => {
-    const s = scene('+b box; +c sphere; +a anim target=c prop=r to=2');
+    const s = scene('+b box; +c sphere; +a anim target=c prop=r from=1 to=2');
     expect(exec(s, '=a target=b')).toBe("err L1 unknown prop 'r' on box");
   });
 
@@ -103,6 +103,6 @@ describe('anim in the language', () => {
   });
 
   it('documents itself', () => {
-    expect(exec(new Scene(), 'help anim')).toBe('anim target=none prop=none from=0 to=1 dur=1 delay=0 loop=repeat|once|pingpong ease=linear|in|out|inout | drives target.prop from..to; the stored scene is not changed');
+    expect(exec(new Scene(), 'help anim')).toBe('anim target=none prop=none from=0 to=1 dur=1 delay=0 loop=repeat|once|pingpong ease=linear|in|out|inout | drives target.prop from..to, both legal values of it; the stored scene is not changed');
   });
 });

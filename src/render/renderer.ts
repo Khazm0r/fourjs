@@ -1,8 +1,9 @@
-import type { MeshType, Nodes, SceneNode, Value } from '../types';
+import type { Bounds, MeshType, Nodes, SceneNode, Value } from '../types';
 import type { Scene } from '../scene';
 import type { Mat4, Vec3 } from '../math';
 import {
   identity,
+  isMirrored,
   lookAt,
   multiply,
   normalMatrix,
@@ -15,20 +16,21 @@ import {
 import { MESH_TYPES, colorToLinear, resolve } from '../schema';
 import { animate, hasAnimations } from '../anim';
 import { geometryFor } from '../geometry';
-import { bounds, isVisible, shapeMatrix, worldMatrix } from '../query';
+import { bounds, isVisible, shapeMatrix, solidIds, worldMatrix } from '../query';
 import { MAX_LIGHTS, SHADER, SHADOW_SHADER } from './shader';
 
 const SAMPLE_COUNT = 4;
 const DEPTH_FORMAT: GPUTextureFormat = 'depth24plus';
 
 // Globals uniform, see the layout comment in shader.ts. Offsets in floats.
-const GLOBALS_FLOATS = 72; // 288 bytes
 const G_VIEW_PROJ = 0;
 const G_CAM_POS = 16;
 const G_PARAMS = 20;
 const G_LIGHTS = 24;
 const LIGHT_FLOATS = 8; // 32-byte stride
-const G_SHADOW = 56;
+const G_SHADOW = G_LIGHTS + MAX_LIGHTS * LIGHT_FLOATS;
+const GLOBALS_FLOATS = G_SHADOW + 16;
+export const GLOBALS_BYTES = GLOBALS_FLOATS * 4;
 
 const SHADOW_SIZE = 2048;
 const SHADOW_FORMAT: GPUTextureFormat = 'depth32float';
@@ -55,6 +57,8 @@ interface MeshBuffers {
 
 interface Draw {
   mesh: MeshBuffers;
+  /** The model matrix mirrors, so the triangles reach the screen clockwise. */
+  mirrored: boolean;
 }
 
 function num(v: Value | undefined, fallback: number): number {
@@ -87,6 +91,53 @@ function parentWorld(nodes: Nodes, props: Record<string, Value>): Mat4 {
   return typeof parent === 'string' && nodes.has(parent) ? worldMatrix(nodes, parent) : identity();
 }
 
+const SHADOW_PAD = 1.05;
+
+/**
+ * The sphere the shadow map covers: around the visible solids, a little wider so nothing at
+ * its rim is cut off. Planes only count when there is nothing else, so a wide ground does
+ * not use up the map's resolution; ground beyond the sphere still receives shadows.
+ */
+export function shadowFit(nodes: Nodes): { centre: Vec3; r: number } | null {
+  const visible = (id: string): boolean => isVisible(nodes, id);
+  let ids = solidIds(nodes).filter(visible);
+  if (ids.length === 0) ids = [...nodes.keys()].filter(visible);
+  const box = ids.length === 0 ? null : bounds(nodes, ids, false);
+  if (!box) return null;
+  const centre: Vec3 = [(box.min[0] + box.max[0]) / 2, (box.min[1] + box.max[1]) / 2, (box.min[2] + box.max[2]) / 2];
+  const half = Math.hypot(box.max[0] - box.min[0], box.max[1] - box.min[1], box.max[2] - box.min[2]) / 2;
+  return { centre, r: Math.max(1e-3, half * SHADOW_PAD) };
+}
+
+// The map's depth range is at most this many radii of the fitted sphere, so a huge ground
+// under a low sun does not use up the depth precision.
+const SHADOW_MAX_DEPTH = 500;
+
+/**
+ * World to shadow map clip space for a sun, and the world size of one texel. Width and height
+ * cover the sphere `fit`. The depth range starts far enough towards the sun to hold all of
+ * `casters`, the box around every visible mesh, so a mesh between the sun and the sphere
+ * (a roof plane) is in the map; it ends at the far side of the sphere.
+ */
+export function shadowProjection(
+  fit: { centre: Vec3; r: number },
+  towardsSun: Vec3,
+  casters: Bounds | null,
+): { viewProj: Mat4; texel: number } {
+  const { centre, r } = fit;
+  let reach = r;
+  if (casters) {
+    for (let c = 0; c < 8; c++) {
+      let along = 0;
+      for (let k = 0; k < 3; k++) along += (((c >> k) & 1 ? casters.max[k] : casters.min[k])! - centre[k]!) * towardsSun[k]!;
+      reach = Math.max(reach, along + r * (SHADOW_PAD - 1));
+    }
+  }
+  reach = Math.min(reach, r * SHADOW_MAX_DEPTH);
+  const sunEye: Vec3 = [centre[0] + towardsSun[0] * reach, centre[1] + towardsSun[1] * reach, centre[2] + towardsSun[2] * reach];
+  return { viewProj: multiply(ortho(-r, r, -r, r, 0, reach + r), lookAt(sunEye, centre)), texel: (2 * r) / SHADOW_SIZE };
+}
+
 export class Renderer {
   /** `now` is the clock that drives animations, in seconds. Default: time since creation. */
   static async create(canvas: HTMLCanvasElement, scene: Scene, now?: () => number): Promise<Renderer> {
@@ -113,6 +164,8 @@ export class Renderer {
   }
 
   private readonly pipeline: GPURenderPipeline;
+  /** The same pass for mirrored meshes, whose front faces are clockwise. */
+  private readonly mirrorPipeline: GPURenderPipeline;
   private readonly objectLayout: GPUBindGroupLayout;
   private readonly globalsBuffer: GPUBuffer;
   private readonly globalsGroup: GPUBindGroup;
@@ -155,7 +208,7 @@ export class Renderer {
         {
           binding: 0,
           visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-          buffer: { type: 'uniform', minBindingSize: GLOBALS_FLOATS * 4 },
+          buffer: { type: 'uniform', minBindingSize: GLOBALS_BYTES },
         },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
@@ -175,29 +228,33 @@ export class Renderer {
     });
 
     const module = device.createShaderModule({ code: SHADER });
-    this.pipeline = device.createRenderPipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [globalsLayout, this.objectLayout] }),
-      vertex: {
-        module,
-        entryPoint: 'vs',
-        buffers: [
-          {
-            arrayStride: 24,
-            attributes: [
-              { shaderLocation: 0, offset: 0, format: 'float32x3' },
-              { shaderLocation: 1, offset: 12, format: 'float32x3' },
-            ],
-          },
-        ],
-      },
-      fragment: { module, entryPoint: 'fs', targets: [{ format }] },
-      primitive: { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'back' },
-      depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: true, depthCompare: 'less' },
-      multisample: { count: SAMPLE_COUNT },
-    });
+    const layout = device.createPipelineLayout({ bindGroupLayouts: [globalsLayout, this.objectLayout] });
+    const mainPipeline = (frontFace: GPUFrontFace): GPURenderPipeline =>
+      device.createRenderPipeline({
+        layout,
+        vertex: {
+          module,
+          entryPoint: 'vs',
+          buffers: [
+            {
+              arrayStride: 24,
+              attributes: [
+                { shaderLocation: 0, offset: 0, format: 'float32x3' },
+                { shaderLocation: 1, offset: 12, format: 'float32x3' },
+              ],
+            },
+          ],
+        },
+        fragment: { module, entryPoint: 'fs', targets: [{ format }] },
+        primitive: { topology: 'triangle-list', frontFace, cullMode: 'back' },
+        depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: true, depthCompare: 'less' },
+        multisample: { count: SAMPLE_COUNT },
+      });
+    this.pipeline = mainPipeline('ccw');
+    this.mirrorPipeline = mainPipeline('cw');
 
     this.globalsBuffer = device.createBuffer({
-      size: GLOBALS_FLOATS * 4,
+      size: GLOBALS_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this.shadowTexture = device.createTexture({
@@ -324,10 +381,15 @@ export class Renderer {
         depthStoreOp: 'discard',
       },
     });
-    pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, this.globalsGroup);
     let bound: MeshBuffers | null = null;
+    let pipeline: GPURenderPipeline | null = null;
     draws.forEach((draw, i) => {
+      const wanted = draw.mirrored ? this.mirrorPipeline : this.pipeline;
+      if (wanted !== pipeline) {
+        pipeline = wanted;
+        pass.setPipeline(wanted);
+      }
       if (draw.mesh !== bound) {
         bound = draw.mesh;
         pass.setVertexBuffer(0, draw.mesh.vertex);
@@ -498,16 +560,14 @@ export class Renderer {
     g[G_PARAMS] = num(sceneProps['ambient'], 0.25);
     g[G_PARAMS + 1] = count;
 
-    // Fit the shadow map to a sphere around everything in the scene.
-    const box = shadowSlot < 0 ? null : bounds(nodes, []);
-    this.shadowOn = box !== null;
-    g[G_PARAMS + 2] = box ? shadowSlot : -1;
-    if (box) {
-      const centre: Vec3 = [(box.min[0] + box.max[0]) / 2, (box.min[1] + box.max[1]) / 2, (box.min[2] + box.max[2]) / 2];
-      const r = Math.max(1e-3, Math.hypot(box.max[0] - box.min[0], box.max[1] - box.min[1], box.max[2] - box.min[2]) / 2);
-      const sunEye: Vec3 = [centre[0] + towardsSun[0] * r, centre[1] + towardsSun[1] * r, centre[2] + towardsSun[2] * r];
-      g.set(multiply(ortho(-r, r, -r, r, 0, 2 * r), lookAt(sunEye, centre)), G_SHADOW);
-      g[G_PARAMS + 3] = (2 * r) / SHADOW_SIZE;
+    const fit = shadowSlot < 0 ? null : shadowFit(nodes);
+    this.shadowOn = fit !== null;
+    g[G_PARAMS + 2] = fit ? shadowSlot : -1;
+    if (fit) {
+      const casters = bounds(nodes, [...nodes.keys()].filter((id) => isVisible(nodes, id)), false);
+      const { viewProj, texel } = shadowProjection(fit, towardsSun, casters);
+      g.set(viewProj, G_SHADOW);
+      g[G_PARAMS + 3] = texel;
     }
   }
 
@@ -563,7 +623,7 @@ export class Renderer {
         data[o + O_MATERIAL + 1] = num(props['rough'], 0.5);
         data[o + O_MATERIAL + 2] = 0;
         data[o + O_MATERIAL + 3] = 0;
-        draws.push({ mesh });
+        draws.push({ mesh, mirrored: isMirrored(model) });
       }
     }
     return draws;

@@ -107,7 +107,7 @@ describe('coerce num', () => {
   it('enforces the exclusive minimum', () => {
     expect(() => coerce(r, '0', 'r')).toThrow('r must be > 0');
     expect(() => coerce(r, -1, 'r')).toThrow('r must be > 0');
-    expect(() => coerce(r, '1e-7', 'r')).toThrow('r must be > 0');
+    expect(() => coerce(r, '1e-7', 'r')).toThrow('r=1e-7 is below the smallest step .0001');
     expect(coerce(r, '.0001', 'r')).toBe(0.0001);
     expect(() => coerce(spec('camera', 'near'), 0, 'near')).toThrow('near must be > 0');
     expect(() => coerce(spec('cylinder', 'h'), '0', 'h')).toThrow('h must be > 0');

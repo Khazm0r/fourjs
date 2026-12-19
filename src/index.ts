@@ -3,7 +3,8 @@
 export { Scene } from './scene';
 export { exec, diffNodes, dump } from './lang';
 export { Renderer } from './render/renderer';
-export { shapeScale, worldMatrix, isVisible, bounds, childrenOf } from './query';
+export { shapeScale, shapeMatrix, unitHalf, solidIds, worldMatrix, isVisible, bounds, childrenOf } from './query';
+export { cameraAxes, isMirrored } from './math';
 
 export type {
   MeshType,

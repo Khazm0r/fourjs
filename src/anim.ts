@@ -55,7 +55,8 @@ export function animate(nodes: Nodes, t: number): Nodes {
 
     const dot = path.indexOf('.');
     const name = dot < 0 ? path : path.slice(0, dot);
-    const spec = TYPES[target.type][name];
+    const specs = TYPES[target.type];
+    const spec = Object.hasOwn(specs, name) ? specs[name] : undefined;
     if (!spec) continue;
     let next: Value;
     if (dot < 0) {

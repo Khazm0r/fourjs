@@ -156,17 +156,17 @@ describe('queries', () => {
     expect(exec(s, 'ls\n+a box\nget a\nrev')).toBe('a:box\n+a box\nr1\nok r1');
   });
 
-  it('get prints parents before children and scene last', () => {
+  it('get prints nodes in insertion order and scene last', () => {
     const s = make('+w box;+g group;+l light kind=point', '=w parent=g;=scene bg=black ambient=.5');
-    expect(exec(s, 'get')).toBe('+g group\n+g/w box\n+l light kind=point\n=scene bg=#000 ambient=.5');
+    expect(exec(s, 'get')).toBe('+w box\n+g group\n+l light kind=point\n=w parent=g\n=scene bg=#000 ambient=.5');
   });
 
   it('get with ids keeps the given order', () => {
     const s = make('+a box;+b sphere r=2');
     expect(exec(s, 'get b a')).toBe('+b sphere r=2\n+a box');
-    expect(exec(s, 'get scene')).toBe('=scene');
+    expect(exec(s, 'get scene')).toBe('empty');
     exec(s, '=scene bg=#102030');
-    expect(exec(s, 'get scene a')).toBe('=scene bg=#102030\n+a box');
+    expect(exec(s, 'get scene a')).toBe('+a box\n=scene bg=#102030');
   });
 
   it('get output replays into the same scene', () => {

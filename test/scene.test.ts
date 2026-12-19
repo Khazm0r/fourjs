@@ -268,13 +268,15 @@ describe('del', () => {
     const errs = errorsOf(
       s.apply([
         { op: 'del', id: 'cam' },
-        { op: 'del', id: 'cam' },
+        { op: 'set', id: 'cam', props: { fov: 40 } },
       ]),
     );
     expect(errs).toEqual([{ index: 1, msg: "no node 'cam'" }]);
     expect(props(s, 'scene')).toEqual({ cam: 'cam' });
+    // Removing it a second time in the same batch is not an error.
     revOf(
       s.apply([
+        { op: 'del', id: 'cam' },
         { op: 'del', id: 'cam' },
         { op: 'add', id: 'cam', type: 'box' },
       ]),
@@ -297,11 +299,13 @@ describe('history', () => {
     expect([...s.nodes.keys()]).toEqual(['scene']);
     expect(s.undo()).toEqual({ ok: false, errors: [{ index: 0, msg: 'nothing to undo' }] });
     expect(s.redo(2)).toEqual({ ok: true, rev: 2 });
-    expect(s.redo(2)).toEqual({ ok: false, errors: [{ index: 0, msg: 'nothing to redo' }] });
-    expect(s.rev).toBe(2);
-    expect(s.redo()).toEqual({ ok: true, rev: 3 });
-    expect(s.undo(4)).toEqual({ ok: false, errors: [{ index: 0, msg: 'nothing to undo' }] });
+    // A count beyond the history moves as far as it goes.
+    expect(s.redo(2)).toEqual({ ok: true, rev: 3 });
+    expect(s.redo()).toEqual({ ok: false, errors: [{ index: 0, msg: 'nothing to redo' }] });
     expect(s.rev).toBe(3);
+    expect(s.undo(4)).toEqual({ ok: true, rev: 0 });
+    expect(s.undo(4)).toEqual({ ok: false, errors: [{ index: 0, msg: 'nothing to undo' }] });
+    expect(s.redo(3)).toEqual({ ok: true, rev: 3 });
 
     s.undo(2);
     expect(s.rev).toBe(1);

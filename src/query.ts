@@ -136,10 +136,56 @@ export function unitHalf(node: SceneNode): Vec3 {
   }
 }
 
-export function bounds(nodes: Nodes, ids: readonly string[]): Bounds | null {
+/** Corners of the unit shapes that have corners, as x, y, z triples. */
+const CORNERS: Partial<Record<string, readonly number[]>> = {
+  box: [-0.5, -0.5, -0.5, 0.5, -0.5, -0.5, -0.5, 0.5, -0.5, 0.5, 0.5, -0.5, -0.5, -0.5, 0.5, 0.5, -0.5, 0.5, -0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+  wedge: [-0.5, -0.5, -0.5, 0.5, -0.5, -0.5, 0.5, 0.5, -0.5, -0.5, -0.5, 0.5, 0.5, -0.5, 0.5, 0.5, 0.5, 0.5],
+  prism: [-0.5, -0.5, -0.5, 0.5, -0.5, -0.5, 0, 0.5, -0.5, -0.5, -0.5, 0.5, 0.5, -0.5, 0.5, 0, 0.5, 0.5],
+  plane: [-0.5, 0, -0.5, 0.5, 0, -0.5, -0.5, 0, 0.5, 0.5, 0, 0.5],
+};
+
+/** Grows min and max by the exact extent of a unit shape under the matrix m. */
+function extend(type: string, m: Mat4, min: number[], max: number[]): void {
+  const grow = (k: number, lo: number, hi: number): void => {
+    if (lo < min[k]!) min[k] = lo;
+    if (hi > max[k]!) max[k] = hi;
+  };
+  const corners = CORNERS[type];
+  if (corners) {
+    for (let i = 0; i < corners.length; i += 3) {
+      const p = transformPoint(m, [corners[i]!, corners[i + 1]!, corners[i + 2]!]);
+      for (let k = 0; k < 3; k++) grow(k, p[k]!, p[k]!);
+    }
+    return;
+  }
+  for (let k = 0; k < 3; k++) {
+    // Along world axis k a local point (x, y, z) lies at c + ax * x + ay * y + az * z.
+    const ax = m[k]!;
+    const ay = m[4 + k]!;
+    const az = m[8 + k]!;
+    const c = m[12 + k]!;
+    if (type === 'sphere') {
+      const e = Math.hypot(ax, ay, az);
+      grow(k, c - e, c + e);
+    } else {
+      // A disc of radius 1 in the local XZ plane reaches this far.
+      const disc = Math.hypot(ax, az);
+      if (type === 'cylinder') grow(k, c - Math.abs(ay) / 2 - disc, c + Math.abs(ay) / 2 + disc);
+      else grow(k, Math.min(c + ay / 2, c - ay / 2 - disc), Math.max(c + ay / 2, c - ay / 2 + disc));
+    }
+  }
+}
+
+/**
+ * World-space box of the meshes among `ids` and, unless `withDescendants` is false, everything
+ * below them. Hidden meshes count. No ids means every node.
+ */
+export function bounds(nodes: Nodes, ids: readonly string[], withDescendants = true): Bounds | null {
   const picked = new Set<string>();
   if (ids.length === 0) {
     for (const id of nodes.keys()) picked.add(id);
+  } else if (!withDescendants) {
+    for (const id of ids) picked.add(id);
   } else {
     const kids = new Map<string, string[]>();
     for (const node of nodes.values()) {
@@ -164,18 +210,7 @@ export function bounds(nodes: Nodes, ids: readonly string[]): Bounds | null {
     const node = nodes.get(id);
     if (!node || !isMesh(node)) continue;
     found = true;
-    const m = multiply(worldMatrix(nodes, id), shapeMatrix(node));
-    const h = unitHalf(node);
-    const hx = h[0];
-    const hy = h[1];
-    const hz = h[2];
-    for (let c = 0; c < 8; c++) {
-      const p = transformPoint(m, [c & 1 ? hx : -hx, c & 2 ? hy : -hy, c & 4 ? hz : -hz]);
-      for (let k = 0; k < 3; k++) {
-        if (p[k]! < min[k]!) min[k] = p[k]!;
-        if (p[k]! > max[k]!) max[k] = p[k]!;
-      }
-    }
+    extend(node.type, multiply(worldMatrix(nodes, id), shapeMatrix(node)), min, max);
   }
   return found ? { min, max } : null;
 }

@@ -102,6 +102,6 @@ describe('anim in the language', () => {
   });
 
   it('documents itself', () => {
-    expect(exec(new Scene(), 'help anim')).toBe('anim target=none prop=none from=0 to=1 dur=1 delay=0 loop=repeat|once|pingpong ease=linear|in|out|inout');
+    expect(exec(new Scene(), 'help anim')).toBe('anim target=none prop=none from=0 to=1 dur=1 delay=0 loop=repeat|once|pingpong ease=linear|in|out|inout | drives target.prop from..to; the stored scene is not changed');
   });
 });

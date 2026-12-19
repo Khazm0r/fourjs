@@ -101,7 +101,7 @@ export function childrenOf(nodes: Nodes, id: string): string[] {
 }
 
 /** Half extents of the unit geometry on each axis. */
-function unitHalf(node: SceneNode): Vec3 {
+export function unitHalf(node: SceneNode): Vec3 {
   switch (node.type) {
     case 'sphere':
       return [1, 1, 1];

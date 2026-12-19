@@ -56,6 +56,13 @@ Short forms that save repetition when building:
 - `+w2 ^w1 pos.x=.7` adds a copy of `w1` and changes only what is given
 - `+w3 pos.z=-.5` (no type) copies the previous `+` line of the batch
 
+Placement without arithmetic:
+
+- `+trunk cylinder h=1.2 bottom=0` rests it on the ground instead of `pos.y=.6`
+- `+crown cone h=2 on=trunk` puts it on top of `trunk`
+- `=cam fit=all` moves the camera so everything is in view
+- `+tree2 ^tree pos.x=4 scale=1.5` copies a group with its children
+
 Motion without a render loop:
 
 - `+spin anim target=car prop=rot.y to=360 dur=4` turns `car` forever
@@ -71,8 +78,9 @@ Seeing without an image:
 Measured token use against equivalent three.js code is in
 [docs/tokens.md](docs/tokens.md); regenerate it with `npm run bench`.
 
-Batches are atomic: if any line fails, nothing changes, and the reply holds one
-`err L<line> <message>` per problem. A batch with at least one edit creates
+Edits in a batch are atomic: if any edit line fails, nothing changes, and the reply
+holds one `err L<line> <message>` per problem. A query line that fails only fails
+itself. A batch with at least one edit creates
 exactly one revision. Queries in a batch see the scene after its edits.
 
 ### Example

@@ -172,7 +172,7 @@ server.registerTool(
   { description, inputSchema: { commands: z.string().describe('One or more command lines') } },
   async ({ commands }) => {
     const reply = run(commands);
-    return { content: [{ type: 'text', text: reply === '' ? 'empty batch' : reply }], isError: reply.startsWith('err') };
+    return { content: [{ type: 'text', text: reply === '' ? 'empty batch' : reply }], isError: /^err /m.test(reply) && !/^ok r\d+$/m.test(reply) };
   },
 );
 

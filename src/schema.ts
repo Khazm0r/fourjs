@@ -106,6 +106,22 @@ export const TYPES: Record<NodeType, Specs> = Object.freeze({
   }),
 });
 
+/** Shown after the props by `help <type>`: what the props alone do not tell. */
+export const TYPE_NOTES: Readonly<Record<NodeType, string>> = Object.freeze({
+  box: 'centred on pos',
+  sphere: 'centred on pos',
+  cylinder: 'axis Y, centred on pos',
+  plane: 'flat in XZ at pos, faces +Y, seen from above only',
+  cone: 'axis Y, tip up, centred on pos',
+  wedge: 'ramp inside size: floor level at -X, full height at +X',
+  prism: 'gable inside size: full width at the bottom, ridge along Z',
+  group: 'moves its children',
+  light: 'dir is where a sun shines to; the first sun with shadow=1 casts shadows',
+  camera: 'fit=all|id moves it to frame that (all skips planes), keeping its direction',
+  anim: 'drives target.prop from..to; the stored scene is not changed',
+  scene: 'set only',
+});
+
 export const MESH_TYPES: readonly MeshType[] = Object.freeze<MeshType[]>([
   'box',
   'sphere',

@@ -2,8 +2,8 @@
 
 import type { Nodes, NodeType, Op, PropSpec, Raw, SceneNode } from './types';
 import { Scene } from './scene';
-import { TYPES, formatDefault, formatNum, formatValue, suggest } from './schema';
-import { bounds } from './query';
+import { MESH_TYPES, TYPES, TYPE_NOTES, formatDefault, formatNum, formatValue, suggest } from './schema';
+import { bounds, childrenOf } from './query';
 import { pick, view } from './look';
 import { animate } from './anim';
 
@@ -14,12 +14,15 @@ export interface ExecOptions {
   time?: number;
 }
 
+/** Lines that only read. A mistake in one of them is reported without discarding the batch's edits. */
+const QUERIES: readonly string[] = ['ls', 'get', 'bounds', 'pick', 'view', 'at', 'at!', 'diff', 'rev', 'help'];
+
 const COMMANDS = ['ls', 'get', 'bounds', 'pick', 'view', 'at', 'diff', 'rev', 'help', 'undo', 'redo'] as const;
 
 type Query =
   | { cmd: 'ls' }
   | { cmd: 'rev' }
-  | { cmd: 'view' }
+  | { cmd: 'view'; ids: string[] }
   | { cmd: 'pick'; u: number; v: number }
   | { cmd: 'get'; ids: string[] }
   | { cmd: 'bounds'; ids: string[] }
@@ -200,18 +203,25 @@ function helpText(): string {
     '=id,id2 k=v ..   set',
     '-id,id2          remove, descendants too',
     'ls | get [id ..] | bounds [id ..] | diff <rev> | rev | help [type]',
-    'pick u,v  node under a frame point, 0..1 from top left | view  what the camera sees: id cover% x=from:to y=from:to [vis=%]',
+    'pick u,v  node under a frame point, 0..1 from top left | view [id ..]  what the camera sees: id cover% x=from:to y=from:to [vis=%]',
     'undo [n] | redo [n]  only line of a batch',
     'motion: +spin anim target=id prop=rot.y to=360 dur=4 drives one number over time | at 1.5 view|pick|bounds  looks at that second',
-    'lines split on newline or ; a batch is atomic: ok r<rev> or err L<n> msg per problem',
+    'lines split on newline or ; edits of a batch are atomic: ok r<rev>, or err L<n> msg per problem and nothing changes; a bad query line only fails itself',
+    'place: bottom=y rests a mesh on height y, on=id on top of id (same group); =cam fit=all|id frames it; +b ^a copies a with its children as b_child',
     'values: num 2 -.5; vec 1,2,3 or 2 for all, pos.y=2; color #rgb #rrggbb or name; bool 1 0; ref id or none',
     `types: ${Object.keys(TYPES).join(' ')} (scene: set only)`,
+    `every mesh (${MESH_TYPES.join(' ')}) has: ${SHARED.map((k) => `${k}=${formatDefault(specsOf('box')[k] as PropSpec)}`).join(' ')}; help <type> lists the rest`,
   ].join('\n');
 }
+
+/** Props every mesh has. `help` prints them once, so `help <mesh type>` can leave them out. */
+const SHARED = ['pos', 'rot', 'scale', 'parent', 'visible', 'color', 'metal', 'rough'];
+const isMeshType = (type: NodeType): boolean => (MESH_TYPES as readonly string[]).includes(type);
 
 function helpType(type: NodeType): string {
   let s: string = type;
   for (const [key, spec] of Object.entries(specsOf(type))) {
+    if (isMeshType(type) && SHARED.includes(key)) continue;
     if (spec.kind === 'enum' && spec.values) {
       const def = typeof spec.def === 'string' ? spec.def : undefined;
       const rest = spec.values.filter((v) => v !== def);
@@ -220,7 +230,8 @@ function helpType(type: NodeType): string {
       s += ` ${key}=${formatDefault(spec)}`;
     }
   }
-  return s;
+  const note = TYPE_NOTES[type];
+  return note === '' ? s : `${s} | ${note}`;
 }
 
 const pct = (f: number): string => (f > 0 && f < 0.005 ? '<1%' : `${Math.round(f * 100)}%`);
@@ -251,13 +262,28 @@ function runQuery(scene: Scene, q: Query, out: string[], aspect: number, time: n
     case 'view': {
       const r = view(moving(), aspect);
       const f = (n: number): string => formatNum(Math.round(n * 100) / 100);
+      // With ids: only those nodes and what is below them, and no background line.
+      let only: Set<string> | undefined;
+      if (q.ids.length > 0) {
+        only = new Set<string>();
+        const add = (id: string): void => {
+          if (only?.has(id)) return;
+          only?.add(id);
+          for (const c of childrenOf(nodes, id)) add(c);
+        };
+        q.ids.forEach(add);
+      }
+      const wanted = (id: string): boolean => only === undefined || only.has(id);
       for (const s of r.seen) {
+        if (!wanted(s.id)) continue;
         const vis = s.unhidden < 0.995 ? ` vis=${pct(s.unhidden)}` : '';
         out.push(`${s.id} ${pct(s.cover)} x=${f(s.box.u0)}:${f(s.box.u1)} y=${f(s.box.v0)}:${f(s.box.v1)}${vis}`);
       }
-      if (r.hidden.length > 0) out.push(`hidden ${r.hidden.join(' ')}`);
-      if (r.offscreen.length > 0) out.push(`offscreen ${r.offscreen.join(' ')}`);
-      out.push(`bg ${pct(r.background)}`);
+      const hidden = r.hidden.filter(wanted);
+      const offscreen = r.offscreen.filter(wanted);
+      if (hidden.length > 0) out.push(`hidden ${hidden.join(' ')}`);
+      if (offscreen.length > 0) out.push(`offscreen ${offscreen.join(' ')}`);
+      if (only === undefined) out.push(`bg ${pct(r.background)}`);
       return;
     }
     case 'get': {
@@ -296,6 +322,8 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
   if (stmts.length === 0) return '';
 
   const problems: Problem[] = [];
+  /** Problems in query lines. They are reported, but do not stop the edits of the batch. */
+  const soft: Problem[] = [];
   const ops: Op[] = [];
   const opLine: number[] = [];
   const queries: { line: number; q: Query; at?: number }[] = [];
@@ -306,6 +334,7 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
   stmts.forEach((stmt, i) => {
     const line = i + 1;
     const errs: string[] = [];
+    let isQuery = false;
     const sigil = stmt.charAt(0);
     if (sigil === '+' || sigil === '=' || sigil === '-') {
       const tokens = stmt.slice(1).trim().split(/\s+/).filter((t) => t !== '');
@@ -373,6 +402,7 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
       const args = tokens.slice(1);
       const arg = args[0];
       const before = queries.length;
+      isQuery = QUERIES.includes(cmd);
       switch (cmd) {
         case 'at!':
           errs.push('expected at <seconds> bounds|pick|view ..');
@@ -385,8 +415,10 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
           else queries.push({ line, q: { cmd, u, v } });
           break;
         }
-        case 'ls':
         case 'view':
+          queries.push({ line, q: { cmd, ids: splitIds(args) } });
+          break;
+        case 'ls':
         case 'rev':
           if (args.length > 0) errs.push(`${cmd} takes no arguments`);
           else queries.push({ line, q: { cmd } });
@@ -425,7 +457,7 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
       const last = queries[queries.length - 1];
       if (at !== undefined && last && queries.length > before) last.at = at;
     }
-    for (const msg of errs) problems.push({ line, msg });
+    for (const msg of errs) (isQuery ? soft : problems).push({ line, msg });
   });
 
   const h = history[0];
@@ -436,7 +468,7 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
 
   // Queries naming ids are checked against the state after the edits, which exists only once
   // the edits are applied; so are edits next to lines that did not parse. Both run on a copy.
-  const namesIds = queries.some(({ q }) => (q.cmd === 'get' || q.cmd === 'bounds') && q.ids.length > 0);
+  const namesIds = queries.some(({ q }) => 'ids' in q && q.ids.length > 0);
   let after: Nodes | undefined = ops.length === 0 ? scene.nodes : undefined;
   if (ops.length > 0 && (problems.length > 0 || namesIds)) {
     const copy = copyOf(scene.nodes);
@@ -449,24 +481,27 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
       }
     }
   }
+  const failed = new Set<Query>();
   if (after && failedAdds.length === 0) {
     for (const { line, q } of queries) {
-      if (q.cmd !== 'get' && q.cmd !== 'bounds') continue;
+      if (!('ids' in q)) continue;
       for (const id of q.ids) {
-        if (!after.has(id)) problems.push({ line, msg: `no node '${id}'${hint(id, after.keys())}` });
+        if (after.has(id)) continue;
+        soft.push({ line, msg: `no node '${id}'${hint(id, after.keys())}` });
+        failed.add(q);
       }
     }
   }
-  if (problems.length > 0) return report(problems);
+  if (problems.length > 0) return report([...problems, ...soft]);
 
-  const out: string[] = [];
+  const out: string[] = soft.length > 0 ? [report(soft)] : [];
   let tail: string | undefined;
   if (ops.length > 0) {
     const r = scene.apply(ops);
-    if (!r.ok) return report(r.errors.map((e) => ({ line: opLine[e.index] ?? 1, msg: e.msg })));
+    if (!r.ok) return report([...r.errors.map((e) => ({ line: opLine[e.index] ?? 1, msg: e.msg })), ...soft]);
     tail = `ok r${r.rev}`;
   }
-  for (const { q, at } of queries) runQuery(scene, q, out, aspect, at ?? time);
+  for (const { q, at } of queries) if (!failed.has(q)) runQuery(scene, q, out, aspect, at ?? time);
   if (tail !== undefined) out.push(tail);
   return out.join('\n');
 }

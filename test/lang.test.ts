@@ -122,17 +122,25 @@ describe('errors', () => {
     expect(s.rev).toBe(0);
   });
 
-  it('a failing query fails the batch before anything is committed', () => {
+  it('a failing query line fails only itself: the edits of the batch still apply', () => {
+    const s = make('+wheel2 box');
+    expect(exec(s, '+b box\nget wheel3')).toBe("err L2 no node 'wheel3'; did you mean 'wheel2'?\nok r2");
+    expect(exec(s, '+c box;bounds c nope77;diff 99;ls')).toBe(
+      "err L2 no node 'nope77'\nerr L3 no revision 99\nwheel2:box b:box c:box\nok r3",
+    );
+    expect(exec(s, 'get nope; rev')).toBe("err L1 no node 'nope'\nr3");
+    expect(exec(s, 'pick 2,2; =c color=red')).toBe('err L1 expected pick u,v with both in 0..1\nok r4');
+  });
+
+  it('a failing edit still discards the whole batch', () => {
     const s = make('+wheel2 box');
     let fired = 0;
     s.onChange(() => fired++);
-    expect(exec(s, '+b box\nget wheel3')).toBe("err L2 no node 'wheel3'; did you mean 'wheel2'?");
-    expect(exec(s, '+b box;bounds b nope77;diff 99')).toBe("err L2 no node 'nope77'\nerr L3 no revision 99");
     expect(exec(s, '+b box;=b rough=2;get b')).toBe('err L2 rough=2 out of range 0..1');
-    expect(exec(s, '-wheel2;get wheel2')).toBe("err L2 no node 'wheel2'");
+    expect(exec(s, '=wheel2 rough=2;pick 9,9')).toBe('err L1 rough=2 out of range 0..1\nerr L2 expected pick u,v with both in 0..1');
+    expect(exec(s, '+b box;lst')).toBe("err L2 unknown command 'lst'; did you mean 'ls'?");
     expect(s.rev).toBe(1);
     expect(fired).toBe(0);
-    expect(exec(s, 'ls')).toBe('wheel2:box');
   });
 });
 
@@ -190,13 +198,13 @@ describe('queries', () => {
   it('help', () => {
     const s = new Scene();
     const text = exec(s, 'help');
-    expect(text.split('\n').length).toBeLessThan(12);
+    expect(text.split('\n').length).toBeLessThan(15);
     for (const word of ['box', 'sphere', 'cylinder', 'plane', 'group', 'light', 'camera', 'scene', '+id', '=id', '-id', 'ls', 'get', 'bounds', 'diff', 'undo', '#rgb']) {
       expect(text).toContain(word);
     }
-    expect(exec(s, 'help box')).toBe('box pos=0 rot=0 scale=1 parent=none visible=1 color=#ccc metal=0 rough=.5 size=1');
+    expect(exec(s, 'help box')).toBe('box size=1 | centred on pos');
     expect(exec(s, 'help light')).toContain(' kind=sun|point ');
-    expect(exec(s, 'help scene')).toBe('scene bg=#1a1d23 ambient=.25 cam=none');
+    expect(exec(s, 'help scene')).toBe('scene bg=#1a1d23 ambient=.25 cam=none | set only');
     expect(exec(s, 'help bx')).toBe("err L1 unknown type 'bx'; did you mean 'box'?");
   });
 });

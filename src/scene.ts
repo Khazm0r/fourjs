@@ -1,4 +1,5 @@
-import { TYPES, coerce, isDefault, suggest } from './schema';
+import { MESH_TYPES, TYPES, coerce, isDefault, resolve, suggest } from './schema';
+import { bounds, shapeScale, unitHalf } from './query';
 import type { ApplyResult, NodeType, Nodes, Op, OpError, PropSpec, Raw, SceneNode, Value } from './types';
 
 const ID_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
@@ -72,8 +73,13 @@ function applyProps(
   const specs = TYPES[type];
   const props: Props = { ...base };
   const errors: string[] = [];
+  const helpers: Record<string, Raw> = {};
   for (const key of Object.keys(raw)) {
     const value = raw[key] as Raw;
+    if (HELPERS[key]?.(type)) {
+      helpers[key] = value;
+      continue;
+    }
     try {
       const dot = key.indexOf('.');
       const name = dot < 0 ? key : key.slice(0, dot);
@@ -106,7 +112,116 @@ function applyProps(
       errors.push(e instanceof Error ? e.message : String(e));
     }
   }
+  // Helpers run last, so they see the size and scale given in the same line.
+  try {
+    applyHelpers(draft, id, type, props, helpers);
+  } catch (e) {
+    errors.push(e instanceof Error ? e.message : String(e));
+  }
   return errors.length === 0 ? { props } : { props, error: errors.join(' | ') };
+}
+
+const isMeshType = (type: NodeType): boolean => (MESH_TYPES as readonly string[]).includes(type);
+
+/**
+ * Input-only keys that are turned into stored props. They save an agent arithmetic:
+ * `bottom` and `on` place a mesh by its underside, `fit` aims a camera.
+ */
+const HELPERS: Readonly<Record<string, (type: NodeType) => boolean>> = {
+  bottom: isMeshType,
+  on: isMeshType,
+  fit: (type) => type === 'camera',
+};
+
+const round2 = (n: number): number => Math.round(n * 100) / 100;
+
+/** Half the height of a mesh in its parent's space, ignoring rotation. */
+function halfHeight(type: NodeType, props: Readonly<Props>): number {
+  const node: SceneNode = { id: '', type, props };
+  const scale = resolve(node)['scale'] as readonly number[];
+  return unitHalf(node)[1] * shapeScale(node)[1] * Math.abs(scale[1] ?? 1);
+}
+
+function applyHelpers(draft: Draft, id: string, type: NodeType, props: Props, helpers: Readonly<Record<string, Raw>>): void {
+  if ('bottom' in helpers && 'on' in helpers) throw new Error('use bottom or on, not both');
+  let floor: number | undefined;
+  if ('bottom' in helpers) floor = coerce(NUM, helpers['bottom'] as Raw, 'bottom') as number;
+  if ('on' in helpers) {
+    const otherId = String(helpers['on']);
+    const other = draft.get(otherId);
+    if (!other) throw new Error(noNode(draft, otherId));
+    if (!isMeshType(other.type)) throw new Error(`on needs a mesh, '${otherId}' is ${article(other.type)}`);
+    if (other.props['parent'] !== props['parent']) throw new Error(`on needs '${id}' and '${otherId}' in the same group`);
+    const pos = resolve(other)['pos'] as readonly number[];
+    floor = (pos[1] ?? 0) + halfHeight(other.type, other.props);
+  }
+  if (floor !== undefined) {
+    const spec = TYPES[type]['pos'] as PropSpec;
+    const pos = ((props['pos'] ?? spec.def) as readonly number[]).slice();
+    pos[1] = floor + halfHeight(type, props);
+    const next = coerce(spec, pos, 'pos');
+    if (isDefault(spec, next)) delete props['pos'];
+    else props['pos'] = next;
+  }
+  if ('fit' in helpers) {
+    const what = String(helpers['fit']);
+    if (what !== 'all' && !draft.has(what)) throw new Error(noNode(draft, what));
+    // `all` leaves out planes: a wide ground would push the camera so far back that nothing else is visible.
+    const solids = [...draft.values()].filter((n) => isMeshType(n.type) && n.type !== 'plane').map((n) => n.id);
+    const box = bounds(draft, what !== 'all' ? [what] : solids.length > 0 ? solids : []);
+    if (!box) throw new Error(what === 'all' ? 'nothing to fit' : `'${what}' has nothing to fit`);
+    const cam = resolve({ id: '', type, props });
+    const eye = cam['pos'] as readonly number[];
+    const target = cam['target'] as readonly number[];
+    let dir = [0, 1, 2].map((i) => (eye[i] as number) - (target[i] as number));
+    let len = Math.hypot(...dir);
+    if (len < 1e-9) {
+      dir = [4, 3, 6];
+      len = Math.hypot(...dir);
+    }
+    const centre = [0, 1, 2].map((i) => ((box.min[i] as number) + (box.max[i] as number)) / 2);
+    const radius = Math.max(0.01, Math.hypot(...[0, 1, 2].map((i) => (box.max[i] as number) - (box.min[i] as number))) / 2);
+    // Far enough for the bounding sphere to fit the vertical angle, which also fits any frame at least as wide as high.
+    const dist = (radius / Math.sin(((cam['fov'] as number) * Math.PI) / 360)) * 1.05;
+    const set = (key: string, v: number[]): void => {
+      const spec = TYPES[type][key] as PropSpec;
+      const next = coerce(spec, v.map(round2), key);
+      if (isDefault(spec, next)) delete props[key];
+      else props[key] = next;
+    };
+    set('target', centre);
+    set('pos', centre.map((c, i) => c + ((dir[i] as number) / len) * dist));
+  }
+}
+
+/** Copies everything below `srcId` under `dstId`, and the animations that drive the copied nodes. */
+function copySubtree(draft: Draft, srcId: string, dstId: string): string | undefined {
+  const renamed = new Map<string, string>([[srcId, dstId]]);
+  const before = [...draft.values()];
+  const walk = (from: string, to: string): string | undefined => {
+    for (const child of before) {
+      if (child.props['parent'] !== from || child.id === dstId) continue;
+      const newId = `${dstId}_${child.id}`;
+      if (draft.has(newId)) return `'${newId}' already exists`;
+      draft.set(newId, makeNode(newId, child.type, { ...child.props, parent: to }));
+      renamed.set(child.id, newId);
+      const problem = walk(child.id, newId);
+      if (problem !== undefined) return problem;
+    }
+    return undefined;
+  };
+  const problem = walk(srcId, dstId);
+  if (problem !== undefined) return problem;
+  for (const a of before) {
+    const target = a.props['target'];
+    if (a.type !== 'anim' || typeof target !== 'string' || renamed.has(a.id)) continue;
+    const to = renamed.get(target);
+    if (to === undefined) continue;
+    const newId = `${dstId}_${a.id}`;
+    if (draft.has(newId)) return `'${newId}' already exists`;
+    draft.set(newId, makeNode(newId, 'anim', { ...a.props, target: to }));
+  }
+  return undefined;
 }
 
 /** An anim must name a number its target really has. Returns the problem, if any. */
@@ -151,7 +266,8 @@ function applyOp(draft: Draft, op: Op): string | undefined {
       }
       const res = applyProps(draft, id, type as NodeType, base, op.props ?? {});
       draft.set(id, makeNode(id, type as NodeType, res.props));
-      return res.error ?? checkAnim(draft, id);
+      const copyProblem = op.like === undefined ? undefined : copySubtree(draft, op.like, id);
+      return res.error ?? copyProblem ?? checkAnim(draft, id);
     }
     case 'set': {
       const node = draft.get(op.id);

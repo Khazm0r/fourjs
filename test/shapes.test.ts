@@ -122,6 +122,6 @@ describe('pick', () => {
 describe('help', () => {
   it('lists the new types and their props', () => {
     expect(exec(new Scene(), 'help')).toContain('cone wedge prism');
-    expect(exec(new Scene(), 'help cone')).toBe('cone pos=0 rot=0 scale=1 parent=none visible=1 color=#ccc metal=0 rough=.5 r=.5 h=1');
+    expect(exec(new Scene(), 'help cone')).toBe('cone r=.5 h=1 | axis Y, tip up, centred on pos');
   });
 });

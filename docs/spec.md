@@ -56,6 +56,19 @@ Active camera: `scene.cam`, else the first camera node in insertion order, else 
 built-in camera with the camera defaults. With no visible light in the scene the
 renderer uses one built-in sun with the light defaults.
 
+### Input-only helpers
+
+These keys are accepted in `+` and `=` lines and turned into stored props, so they never
+show up in `get`:
+
+- `bottom=y` on a mesh: sets `pos.y` so its underside rests at height `y`. Uses the size and
+  scale given in the same line and ignores rotation.
+- `on=id` on a mesh: like `bottom`, at the top of mesh `id`. Both must be in the same group.
+- `fit=all` or `fit=id` on a camera: moves `pos` and `target` so the bounding sphere of
+  everything, or of `id` and what is below it, fills the view. `all` leaves out planes, so a wide
+  ground does not push the camera away. The viewing direction is kept.
+  It fits the vertical angle, so it also fits any frame at least as wide as it is high.
+
 ### Values
 
 - num: `2`, `-1.5`, `.5`
@@ -82,7 +95,8 @@ Tokens are separated by whitespace. A space after the sigil is optional.
 Edits:
 - `+id type [key=value ...]`   add a node
 - `+parent/id type ...`        add a node as a child, same as `parent=parent`
-- `+id ^src [key=value ...]`   add a copy of node `src` (type and props), then apply the given props
+- `+id ^src [key=value ...]`   add a copy of node `src` (type and props), then apply the given props.
+                               Children of `src` are copied too, as `id_child`, and so are the anims that drive them.
 - `+id key=value ...`          no type: copy the previous `+` line of this batch, then apply the props
 - `=id[,id...] key=value ...`  set props on one or more nodes
 - `-id[,id...]`                remove nodes, their descendants too. A removed camera clears `scene.cam`.
@@ -92,7 +106,8 @@ Queries (never change the scene):
 - `get [id ...]`     nodes as replayable edit lines; all nodes when no id is given
 - `bounds [id ...]`  world-space box of each id including descendants; whole scene when no id
 - `pick u,v`         the node under a point of the frame; `u`,`v` are 0..1 from the top left
-- `view`             what the active camera sees, sampled with a grid of rays
+- `view [id ...]`    what the active camera sees, sampled with a grid of rays; with ids only
+                     those nodes and what is below them, without the `bg` line
 - `at <seconds> bounds|pick|view ...`  run that query at a chosen moment instead of now
 - `diff <rev>`       edit lines that turn revision `<rev>` into the current scene
 - `rev`              current revision
@@ -103,7 +118,9 @@ History (must be the only line of a batch):
 
 ### Batch semantics
 
-- All edits of a batch are applied atomically. If any line fails, nothing changes.
+- All edits of a batch are applied atomically. If any edit line fails, nothing changes.
+- A query line that fails (unknown id, bad argument) only fails itself: its `err` line is
+  printed first, the edits still apply and the other queries still answer.
 - Every problem in the batch is reported, not just the first one. Several bad props on one line are joined with ` | `.
 - A batch with at least one edit creates exactly one new revision.
 - Queries in a batch see the scene after all edits of that batch.
@@ -116,8 +133,8 @@ Plain text, one item per line, no decoration.
 
 - Edits succeeded: query output lines first (in input order), then `ok r<rev>`.
 - Only queries: just the query output.
-- Any failure: one line per problem, `err L<line> <message>`, where `<line>` is the
-  1-based index of the statement in the batch (blank statements do not count). Nothing else.
+- A failed edit: one line per problem in the batch, `err L<line> <message>`, where `<line>` is
+  the 1-based index of the statement in the batch (blank statements do not count). Nothing else.
 - `undo` / `redo`: `ok r<rev>`, or `err L1 nothing to undo` / `err L1 nothing to redo`.
 
 Query output formats:
@@ -137,9 +154,10 @@ Query output formats:
   The frame's aspect ratio comes from the host (`exec(scene, input, { aspect })`), 16:9 by default.
   Both commands run on the CPU against the exact primitives, so they need no GPU.
 - `rev` -> `r5`
-- `help` -> a grammar summary under 12 lines that lists the types.
-  `help box` -> `box pos=0 rot=0 scale=1 parent=none visible=1 color=#ccc metal=0 rough=.5 size=1`
-  (one line, schema order, defaults in canonical format, enums as `kind=sun|point` with the default first).
+- `help` -> a grammar summary under 15 lines that lists the types.
+  The summary lists once the props every mesh has. `help box` -> `box size=1 | centred on pos`
+  (one line, schema order, defaults in canonical format, enums as `kind=sun|point` with the default first),
+  followed by ` | ` and a note on what the props do not tell, such as which way a wedge rises.
 
 Error messages are short and name the fix where one exists:
 - `unknown type 'bx'; did you mean 'box'?`

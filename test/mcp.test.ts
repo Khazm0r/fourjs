@@ -41,9 +41,9 @@ afterAll(async () => {
 });
 
 describe('MCP server', () => {
-  it('offers exactly one tool that carries the grammar', async () => {
+  it('offers two tools, and `four` carries the grammar', async () => {
     const { tools } = await client.listTools();
-    expect(tools.map((t) => t.name)).toEqual(['four']);
+    expect(tools.map((t) => t.name)).toEqual(['four', 'shot']);
     expect(tools[0]?.description).toContain('+id type k=v');
   });
 
@@ -57,6 +57,16 @@ describe('MCP server', () => {
     expect(r.isError).toBe(true);
     expect(r.text).toBe("err L1 unknown prop 'colour' on box; did you mean 'color'?");
     expect((await call('rev')).text).toBe('r1');
+  });
+
+  it('returns a PNG of the requested width from `shot`', async () => {
+    const r = await client.callTool({ name: 'shot', arguments: { width: 96 } });
+    const item = (r.content as { type: string; data: string; mimeType: string }[])[0]!;
+    expect(item.type).toBe('image');
+    expect(item.mimeType).toBe('image/png');
+    const png = Buffer.from(item.data, 'base64');
+    expect(png.subarray(1, 4).toString('ascii')).toBe('PNG');
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([96, 54]);
   });
 
   it('saves the scene to --file after a change', () => {

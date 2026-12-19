@@ -1,10 +1,11 @@
-// four.js MCP server. One scene, one tool.
+// four.js MCP server. One scene, two tools.
 //
 //   node dist/mcp/server.cjs [--port 4400] [--file scene.four]
 //
-// The agent talks to the scene through the single tool `four`, which takes a batch
-// of commands and returns the plain-text reply. One tool keeps the tool list an
-// agent has to carry in every request as small as possible.
+// The agent talks to the scene through the tool `four`, which takes a batch of
+// commands and returns the plain-text reply. `shot` returns a picture for the cases
+// where text is not enough. Two tools keep the list an agent carries in every
+// request small.
 //
 // A small HTTP server on 127.0.0.1 lets a person watch: it serves the viewer page
 // and streams the scene to it. `--port 0` turns it off. `--file` loads a scene at
@@ -21,6 +22,8 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { Scene } from '../src/scene';
 import { dump, exec } from '../src/lang';
+import { renderImage } from '../src/trace';
+import { encodePng } from './png';
 
 function flag(name: string): string | undefined {
   const i = process.argv.indexOf(`--${name}`);
@@ -164,6 +167,21 @@ server.registerTool(
   async ({ commands }) => {
     const reply = run(commands);
     return { content: [{ type: 'text', text: reply === '' ? 'empty batch' : reply }], isError: reply.startsWith('err') };
+  },
+);
+
+server.registerTool(
+  'shot',
+  {
+    description:
+      'Render the scene through its camera as a PNG. Costs image tokens: use `view` and `pick` in `four` when text is enough. Rendered on the CPU with the viewer\'s lighting, no shadows.',
+    inputSchema: { width: z.number().int().min(64).max(1024).optional().describe('Pixels, default 384') },
+  },
+  async ({ width }) => {
+    const w = width ?? 384;
+    const h = Math.max(1, Math.round(w / aspect));
+    const image = renderImage(scene.nodes, w, h);
+    return { content: [{ type: 'image', data: encodePng(w, h, image.data).toString('base64'), mimeType: 'image/png' }] };
   },
 );
 

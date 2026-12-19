@@ -243,6 +243,14 @@ export function pick(nodes: Nodes, aspect: number, u: number, v: number): Hit | 
 export function view(nodes: Nodes, aspect: number): View;
 ```
 
+### `src/trace.ts`
+
+```ts
+export function renderImage(nodes: Nodes, width: number, height: number, samples?: number): Image; // RGB bytes, rows from the top
+```
+A CPU ray caster over the exact primitives with the lighting of `render/shader.ts`.
+The two must be changed together.
+
 ### `src/render/renderer.ts`
 
 ```ts

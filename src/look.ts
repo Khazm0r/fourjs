@@ -56,17 +56,17 @@ export function activeCamera(nodes: Nodes): Camera {
 }
 
 /** Ray direction through frame point (u, v), both 0..1 from the top left. Its forward component is 1, so t is depth. */
-function rayDir(c: Camera, aspect: number, u: number, v: number): Vec3 {
+export function rayDir(c: Camera, aspect: number, u: number, v: number): Vec3 {
   const a = (2 * u - 1) * c.half * aspect;
   const b = (1 - 2 * v) * c.half;
   return [-c.z[0] + c.x[0] * a + c.y[0] * b, -c.z[1] + c.x[1] * a + c.y[1] * b, -c.z[2] + c.x[2] * a + c.y[2] * b];
 }
 
 /** A convex solid as half-spaces: a point p is inside when n . p <= d for every [nx, ny, nz, d]. */
-type Planes = readonly (readonly [number, number, number, number])[];
+export type Planes = readonly (readonly [number, number, number, number])[];
 const SLAB: Planes = [[0, 0, 1, 0.5], [0, 0, -1, 0.5], [0, -1, 0, 0.5]];
-const WEDGE: Planes = [...SLAB, [1, 0, 0, 0.5], [-1, 1, 0, 0]];
-const PRISM: Planes = [...SLAB, [1, 0.5, 0, 0.25], [-1, 0.5, 0, 0.25]];
+export const WEDGE: Planes = [...SLAB, [1, 0, 0, 0.5], [-1, 1, 0, 0]];
+export const PRISM: Planes = [...SLAB, [1, 0.5, 0, 0.25], [-1, 0.5, 0, 0.25]];
 
 function hitConvex(planes: Planes, o: Vec3, d: Vec3, tMin: number): number {
   let t0 = -Infinity;
@@ -83,7 +83,7 @@ function hitConvex(planes: Planes, o: Vec3, d: Vec3, tMin: number): number {
 }
 
 /** Smallest t >= tMin where origin + t * dir enters the unit shape, in the shape's local space. */
-function hitUnit(type: MeshType, o: Vec3, d: Vec3, tMin: number): number {
+export function hitUnit(type: MeshType, o: Vec3, d: Vec3, tMin: number): number {
   switch (type) {
     case 'box': {
       let t0 = -Infinity;
@@ -175,13 +175,13 @@ function hitUnit(type: MeshType, o: Vec3, d: Vec3, tMin: number): number {
   }
 }
 
-interface Target {
+export interface Target {
   id: string;
   type: MeshType;
   inverse: Mat4;
 }
 
-function targets(nodes: Nodes): Target[] {
+export function targets(nodes: Nodes): Target[] {
   const out: Target[] = [];
   for (const n of nodes.values()) {
     if (!(MESH_TYPES as readonly string[]).includes(n.type) || !isVisible(nodes, n.id)) continue;

@@ -132,9 +132,11 @@ The full design, the scene model and every module contract are in
 
 ## MCP server
 
-An agent can drive a scene through the Model Context Protocol. The server offers a
-single tool, `four`, that takes a batch of commands and returns the reply, so the
-tool list an agent carries stays small.
+An agent can drive a scene through the Model Context Protocol. The server offers
+two tools, so the tool list an agent carries stays small:
+
+- `four` takes a batch of commands and returns the reply
+- `shot` returns a PNG of the scene for the cases where text is not enough
 
 ```sh
 npm run build
@@ -152,8 +154,11 @@ Register it with an MCP client, for example:
   turns it off. Only pages from this machine are accepted.
 - `--file` loads a scene at start and saves it after every change, as plain
   command lines.
-- The server has no renderer. `pick` and `view` work without one; images come
-  from the viewer page only.
+- `shot` renders on the CPU with a ray caster that uses the same lighting as the
+  WebGPU shader, so it needs no browser and no GPU. On a test scene its picture
+  differed from the WebGPU one by 0.2 of 255 levels on average, with visible
+  differences only along edges. Default width is 384 pixels; a wider picture costs
+  an agent more tokens.
 
 ## Status
 
@@ -162,14 +167,14 @@ Implemented:
 - scene model (flat node map, only non-default props stored)
 - command language with atomic batches and collected errors
 - undo, redo and `diff` between revisions
-- MCP server with a live viewer
+- MCP server with a live viewer and CPU-rendered snapshots
 - bounds query, `pick` and `view` (ray casting on the CPU, no GPU needed)
 - token comparison against three.js (`npm run bench`)
+- CPU software renderer with the same lighting as the WebGPU one (`renderImage`)
 - basic lit renderer: not PBR, no shadows, no textures, no model import
 
 Not yet:
 
 - headless rendering
-- image snapshots through the MCP server
 - a token comparison on a larger task set and with other tokenizers; the current
   one covers six small jobs

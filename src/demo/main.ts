@@ -1,4 +1,4 @@
-import { Scene, exec, Renderer } from '../index';
+import { Scene, exec, diffNodes, Renderer } from '../index';
 
 declare global {
   interface Window {
@@ -40,6 +40,13 @@ const form = el<HTMLFormElement>('entry');
 const input = el<HTMLTextAreaElement>('input');
 
 const scene = new Scene();
+
+// Live mode: `?live=1` mirrors the scene of the MCP server that serves this page,
+// `?live=http://127.0.0.1:4400` that of a server elsewhere. Console input then goes
+// to the server, so a person and an agent edit the same scene.
+const liveParam = new URLSearchParams(location.search).get('live');
+const live = liveParam === null ? undefined : /^https?:/.test(liveParam) ? liveParam.replace(/\/$/, '') : '';
+
 let renderer: Renderer | undefined;
 
 function appendLines(parent: HTMLElement, text: string, kind: 'in' | 'out'): void {
@@ -51,21 +58,40 @@ function appendLines(parent: HTMLElement, text: string, kind: 'in' | 'out'): voi
   }
 }
 
-/** Runs a batch, appends input and reply to the log, returns the reply. */
-function run(source: string): string {
-  let reply: string;
-  try {
-    reply = exec(scene, source, frame());
-  } catch (e) {
-    reply = `err ${e instanceof Error ? e.message : String(e)}`;
-  }
-  const block = document.createElement('div');
+function show(source: string, reply: string): void {  const block = document.createElement('div');
   block.className = 'entry-block';
   appendLines(block, source, 'in');
   if (reply !== '') appendLines(block, reply, 'out');
   log.append(block);
   log.scrollTop = log.scrollHeight;
-  return reply;
+}
+
+/** Runs a batch locally, or on the server in live mode, and logs input and reply. */
+function run(source: string): void {
+  if (live === undefined) {
+    let reply: string;
+    try {
+      reply = exec(scene, source, frame());
+    } catch (e) {
+      reply = `err ${e instanceof Error ? e.message : String(e)}`;
+    }
+    show(source, reply);
+    return;
+  }
+  fetch(`${live}/exec?aspect=${frame().aspect.toFixed(4)}`, { method: 'POST', body: source })
+    .then((r) => r.text())
+    .then(
+      (reply) => show(source, reply),
+      () => show(source, 'err server not reachable'),
+    );
+}
+
+/** Makes the local scene equal to the server's, given its `get` lines. */
+function mirror(lines: string[]): void {
+  const theirs = new Scene();
+  exec(theirs, lines.join('\n'));
+  const changes = diffNodes(scene.nodes, theirs.nodes);
+  if (changes.length > 0) exec(scene, changes.join('\n'));
 }
 
 function updateStatus(): void {
@@ -105,7 +131,13 @@ window.four = {
   },
 };
 
-run(STARTER);
+if (live === undefined) {
+  run(STARTER);
+} else {
+  const events = new EventSource(`${live}/events?aspect=${frame().aspect.toFixed(4)}`);
+  events.onmessage = (e) => mirror(JSON.parse(String(e.data)) as string[]);
+  show('live', `mirroring ${live === '' ? location.origin : live}`);
+}
 updateStatus();
 
 Renderer.create(canvas, scene).then(

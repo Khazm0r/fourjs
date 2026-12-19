@@ -129,6 +129,31 @@ exec(scene, '+box1 box pos=0,.5,0');
 The full design, the scene model and every module contract are in
 [docs/spec.md](docs/spec.md).
 
+## MCP server
+
+An agent can drive a scene through the Model Context Protocol. The server offers a
+single tool, `four`, that takes a batch of commands and returns the reply, so the
+tool list an agent carries stays small.
+
+```sh
+npm run build
+node dist/mcp/server.cjs --port 4400 --file scene.four
+```
+
+Register it with an MCP client, for example:
+
+```json
+{ "mcpServers": { "four": { "command": "node", "args": ["/path/to/fourjs/dist/mcp/server.cjs"] } } }
+```
+
+- `--port` (default 4400) serves a live viewer on `http://127.0.0.1:<port>/`. It
+  mirrors the server's scene, and its console edits that same scene. `--port 0`
+  turns it off. Only pages from this machine are accepted.
+- `--file` loads a scene at start and saves it after every change, as plain
+  command lines.
+- The server has no renderer. `pick` and `view` work without one; images come
+  from the viewer page only.
+
 ## Status
 
 Implemented:
@@ -136,6 +161,7 @@ Implemented:
 - scene model (flat node map, only non-default props stored)
 - command language with atomic batches and collected errors
 - undo, redo and `diff` between revisions
+- MCP server with a live viewer
 - bounds query, `pick` and `view` (ray casting on the CPU, no GPU needed)
 - token comparison against three.js (`npm run bench`)
 - basic lit renderer: not PBR, no shadows, no textures, no model import
@@ -143,6 +169,6 @@ Implemented:
 Not yet:
 
 - headless rendering
-- MCP adapter
+- image snapshots through the MCP server
 - a token comparison on a larger task set and with other tokenizers; the current
   one covers six small jobs

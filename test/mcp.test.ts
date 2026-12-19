@@ -1,0 +1,93 @@
+// Talks to the real server over the MCP stdio protocol and over its viewer port.
+
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { build } from 'esbuild';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+const PORT = 45173;
+const base = `http://127.0.0.1:${PORT}`;
+let dir: string;
+let sceneFile: string;
+let client: Client;
+
+function text(result: unknown): string {
+  const content = (result as { content: { type: string; text: string }[] }).content;
+  return content.map((c) => c.text).join('\n');
+}
+
+async function call(commands: string): Promise<{ text: string; isError: boolean }> {
+  const r = await client.callTool({ name: 'four', arguments: { commands } });
+  return { text: text(r), isError: r.isError === true };
+}
+
+beforeAll(async () => {
+  dir = mkdtempSync(join(tmpdir(), 'fourjs-mcp-'));
+  sceneFile = join(dir, 'scene.four');
+  const outfile = join(dir, 'mcp', 'server.cjs');
+  await build({ entryPoints: ['mcp/server.ts'], bundle: true, platform: 'node', format: 'cjs', outfile, logLevel: 'silent' });
+  client = new Client({ name: 'test', version: '0' });
+  await client.connect(
+    new StdioClientTransport({ command: process.execPath, args: [outfile, '--port', String(PORT), '--file', sceneFile], stderr: 'ignore' }),
+  );
+}, 30_000);
+
+afterAll(async () => {
+  await client?.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe('MCP server', () => {
+  it('offers exactly one tool that carries the grammar', async () => {
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name)).toEqual(['four']);
+    expect(tools[0]?.description).toContain('+id type k=v');
+  });
+
+  it('runs batches and keeps the scene between calls', async () => {
+    expect(await call('+car group; +car/body box size=2,.5,1 color=red')).toEqual({ text: 'ok r1', isError: false });
+    expect((await call('bounds car')).text).toBe('car min=-1,-.25,-.5 max=1,.25,.5');
+  });
+
+  it('marks failed batches as errors and changes nothing', async () => {
+    const r = await call('=body colour=blue');
+    expect(r.isError).toBe(true);
+    expect(r.text).toBe("err L1 unknown prop 'colour' on box; did you mean 'color'?");
+    expect((await call('rev')).text).toBe('r1');
+  });
+
+  it('saves the scene to --file after a change', () => {
+    expect(readFileSync(sceneFile, 'utf8')).toBe('+car group\n+car/body box color=#f00 size=2,.5,1\n');
+  });
+});
+
+describe('viewer port', () => {
+  it('streams the scene and pushes changes', async () => {
+    const res = await fetch(`${base}/events`);
+    const reader = res.body!.getReader();
+    const next = async (): Promise<string[]> => {
+      const { value } = await reader.read();
+      const line = new TextDecoder().decode(value).trim();
+      return JSON.parse(line.replace(/^data: /, '')) as string[];
+    };
+    expect(await next()).toEqual(['+car group', '+car/body box color=#f00 size=2,.5,1']);
+    await call('=body color=blue');
+    expect(await next()).toEqual(['+car group', '+car/body box color=#00f size=2,.5,1']);
+    await reader.cancel();
+  });
+
+  it('runs console input from the viewer on the same scene', async () => {
+    const r = await fetch(`${base}/exec`, { method: 'POST', body: '+w sphere; ls' });
+    expect(await r.text()).toBe('car:group body:box@car w:sphere\nok r3');
+    expect((await call('rev')).text).toBe('r3');
+  });
+
+  it('refuses pages from other origins', async () => {
+    const r = await fetch(`${base}/exec`, { method: 'POST', body: '-car', headers: { origin: 'https://example.com' } });
+    expect(r.status).toBe(403);
+    expect((await call('ls')).text).toContain('car:group');
+  });
+});

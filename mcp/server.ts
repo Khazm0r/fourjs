@@ -1,0 +1,173 @@
+// four.js MCP server. One scene, one tool.
+//
+//   node dist/mcp/server.cjs [--port 4400] [--file scene.four]
+//
+// The agent talks to the scene through the single tool `four`, which takes a batch
+// of commands and returns the plain-text reply. One tool keeps the tool list an
+// agent has to carry in every request as small as possible.
+//
+// A small HTTP server on 127.0.0.1 lets a person watch: it serves the viewer page
+// and streams the scene to it. `--port 0` turns it off. `--file` loads a scene at
+// start and saves it after every change.
+//
+// stdout belongs to the MCP transport. Diagnostics go to stderr only.
+
+import { createServer } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { extname, join, resolve, sep } from 'node:path';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { z } from 'zod';
+import { Scene } from '../src/scene';
+import { dump, exec } from '../src/lang';
+
+function flag(name: string): string | undefined {
+  const i = process.argv.indexOf(`--${name}`);
+  return i < 0 ? undefined : process.argv[i + 1];
+}
+
+const port = Number(flag('port') ?? 4400);
+const file = flag('file');
+const viewerDir = resolve(__dirname, '..');
+
+const scene = new Scene();
+/** Frame shape used by `pick` and `view`: the connected viewer's canvas, else 16:9. */
+let aspect = 16 / 9;
+
+if (file !== undefined && existsSync(file)) {
+  const reply = exec(scene, readFileSync(file, 'utf8'));
+  if (reply.startsWith('err')) console.error(`four.js: ${file} did not load:\n${reply}`);
+}
+
+const state = (): string => JSON.stringify(dump(scene.nodes));
+
+const viewers = new Set<ServerResponse>();
+scene.onChange(() => {
+  if (file !== undefined) {
+    try {
+      writeFileSync(file, dump(scene.nodes).join('\n') + '\n');
+    } catch (e) {
+      console.error(`four.js: cannot write ${file}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  const msg = `data: ${state()}\n\n`;
+  for (const v of viewers) v.write(msg);
+});
+
+function run(commands: string): string {
+  try {
+    return exec(scene, commands, { aspect });
+  } catch (e) {
+    return `err ${e instanceof Error ? e.message : String(e)}`;
+  }
+}
+
+// ---- viewer -------------------------------------------------------------------
+
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+};
+
+/** Only pages served from this machine may talk to the scene. */
+function localOrigin(req: IncomingMessage): boolean {
+  const origin = req.headers.origin;
+  if (origin === undefined) return true;
+  try {
+    const host = new URL(origin).hostname;
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host.endsWith('.localhost');
+  } catch {
+    return false;
+  }
+}
+
+function noteAspect(url: URL): void {
+  const a = Number(url.searchParams.get('aspect'));
+  if (Number.isFinite(a) && a > 0.1 && a < 10) aspect = a;
+}
+
+function handle(req: IncomingMessage, res: ServerResponse): void {
+  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  if (!localOrigin(req)) {
+    res.writeHead(403).end();
+    return;
+  }
+  const cors = req.headers.origin === undefined ? {} : { 'access-control-allow-origin': req.headers.origin };
+
+  if (url.pathname === '/events') {
+    noteAspect(url);
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive', ...cors });
+    res.write(`data: ${state()}\n\n`);
+    viewers.add(res);
+    req.on('close', () => viewers.delete(res));
+    return;
+  }
+
+  if (url.pathname === '/exec' && req.method === 'POST') {
+    noteAspect(url);
+    let body = '';
+    req.on('data', (chunk: Buffer) => {
+      body += chunk.toString('utf8');
+      if (body.length > 1_000_000) req.destroy();
+    });
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', ...cors });
+      res.end(run(body));
+    });
+    return;
+  }
+
+  if (req.method !== 'GET') {
+    res.writeHead(405).end();
+    return;
+  }
+  if (url.pathname === '/' && !url.searchParams.has('live')) {
+    res.writeHead(302, { location: '/?live=1' }).end();
+    return;
+  }
+  const path = resolve(join(viewerDir, url.pathname === '/' ? 'index.html' : url.pathname));
+  const inside = path === viewerDir || path.startsWith(viewerDir + sep);
+  if (!inside || path.startsWith(join(viewerDir, 'mcp')) || !existsSync(path) || !statSync(path).isFile()) {
+    res.writeHead(404, { 'content-type': 'text/plain' }).end('not found');
+    return;
+  }
+  res.writeHead(200, { 'content-type': MIME[extname(path)] ?? 'application/octet-stream' });
+  res.end(readFileSync(path));
+}
+
+if (port > 0) {
+  const http = createServer(handle);
+  http.on('error', (e) => console.error(`four.js: viewer not started: ${e.message}`));
+  http.listen(port, '127.0.0.1', () => console.error(`four.js: viewer at http://127.0.0.1:${port}/`));
+}
+
+// ---- MCP ----------------------------------------------------------------------
+
+const description = [
+  'Edit and inspect a live 3D scene with terse text commands. Send several lines in one call; a batch is atomic.',
+  'Y up, metres, degrees. Send `help <type>` once to see a type\'s props and defaults.',
+  port > 0 ? `A person can watch at http://127.0.0.1:${port}/` : '',
+  exec(new Scene(), 'help'),
+]
+  .filter((s) => s !== '')
+  .join('\n');
+
+const server = new McpServer({ name: 'four.js', version: '0.0.1' });
+
+server.registerTool(
+  'four',
+  { description, inputSchema: { commands: z.string().describe('One or more command lines') } },
+  async ({ commands }) => {
+    const reply = run(commands);
+    return { content: [{ type: 'text', text: reply === '' ? 'empty batch' : reply }], isError: reply.startsWith('err') };
+  },
+);
+
+server.connect(new StdioServerTransport()).catch((e: unknown) => {
+  console.error(`four.js: ${e instanceof Error ? e.message : String(e)}`);
+  process.exit(1);
+});

@@ -5,7 +5,7 @@ import type { World } from './world';
 import { LAYOUTS, MAX_PLACEMENTS } from './layout';
 import { expandProps, LAYOUT_FIELDS, shortProp } from './shorthand';
 import { assemble } from './assembly';
-import { draftEdits, type Scene } from './scene';
+import { draftEdits, isInitial, replayInitial, type Scene } from './scene';
 import { MESH_TYPES, TYPES, TYPE_NOTES, formatDefault, formatNum, formatValue, suggest } from './schema';
 import { bounds, childIndex, descendants, solidIds } from './query';
 import { pick, view } from './look';
@@ -13,6 +13,8 @@ import { animate } from './anim';
 import { checkScene, distanceBetween, nearest, type CheckKind, type CheckOptions, type Measurement } from './spatial';
 
 export interface ExecOptions {
+  /** Set false to bypass both lookup and storage of a repeated initial batch. */
+  cache?: boolean;
   /** Shared batch-local part and material definitions (def and mat lines). */
   library?: string;
   /** Width / height for fitting cameras, picking, viewing and visibility checks. Default 16:9. */
@@ -278,6 +280,7 @@ const PLACED_BY: Readonly<Record<string, readonly string[]>> = {
   on: ['bottom', 'on', 'pos', 'pos.y'],
 };
 const POS_KEYS: readonly string[] = ['pos', 'pos.x', 'pos.y', 'pos.z'];
+const PLACE_KEYS = Object.keys(PLACED_BY);
 
 function helpText(full = false): string {
   const layouts = `Local placements, max ${MAX_PLACEMENTS}. Source counts first, then id_1, id_2... With prefab, prefix=id or parent=id|none all are new, starting at _1.`;
@@ -435,10 +438,22 @@ function runQuery(scene: Scene, q: Query, out: string[], aspect: number, time: n
   }
 }
 
+// A single bounded entry for applications opening the same initial document
+// in multiple views. Never memoize a query, an error, history or a live edit.
+let initial: { input: string; library?: string; aspect: number; nodes: Nodes } | undefined;
+
+/** Drop the last compiled initial scene, for example on closing a document. */
+export function clearSceneCache(): void { initial = undefined; }
+
 /** Runs a batch of statements against the scene and returns the reply text (spec section 2). */
 export function exec(scene: Scene | World, input: string, options: ExecOptions = {}): string {
   if ('exec' in scene) return scene.exec(input);
   const aspect = options.aspect !== undefined && Number.isFinite(options.aspect) && options.aspect > 0 ? options.aspect : 16 / 9;
+  const library = options.library;
+  const reusable = options.cache !== false && isInitial(scene) && input.length + (library?.length ?? 0) <= 65536;
+  if (reusable && initial && initial.input === input && initial.aspect === aspect && initial.library === library) {
+    return `ok r${scene[replayInitial](initial.nodes)}`;
+  }
   const time = options.time !== undefined && Number.isFinite(options.time) && options.time > 0 ? options.time : 0;
   const stmts = input
     .split(/[\n;]/)
@@ -446,7 +461,7 @@ export function exec(scene: Scene | World, input: string, options: ExecOptions =
     .filter((s) => s !== '');
   if (stmts.length === 0) return '';
 
-  const { lines, errors: problems } = assemble(stmts, scene.nodes, COMMANDS, options.library);
+  const { lines, errors: problems } = assemble(stmts, scene.nodes, COMMANDS, library);
   /** Problems in query lines. They are reported, but do not stop the edits of the batch. */
   const soft: Problem[] = [];
   const ops: Op[] = [];
@@ -468,7 +483,8 @@ export function exec(scene: Scene | World, input: string, options: ExecOptions =
     let isQuery = false;
     const sigil = stmt.charAt(0);
     if (sigil === '+' || sigil === '=' || sigil === '-') {
-      const tokens = stmt.slice(1).trim().split(/\s+/).filter((t) => t !== '');
+      const body = stmt.slice(1).trim();
+      const tokens = body ? body.split(/\s+/) : [];
       const mine: Op[] = [];
       if (sigil === '+') {
         // +id type k=v | +id ^src k=v (copy src) | +id k=v (copy the previous + of this batch); id may be parent/id
@@ -487,19 +503,17 @@ export function exec(scene: Scene | World, input: string, options: ExecOptions =
         } else {
           const type = implicit || second.startsWith('^') ? undefined : second;
           const props = parseProps(expandProps(type, tokens.slice(implicit ? 1 : 2), errs), errs);
-          const place: Record<string, Raw> = {};
-          for (const key of Object.keys(PLACED_BY)) {
-            const own = (PLACED_BY[key] as readonly string[]).some((k) => k in props);
-            if (implicit && !own && key in lastPlace) props[key] = lastPlace[key] as Raw;
-            if (key in props) place[key] = props[key] as Raw;
+          // Typed children never inherit placement. Only a typeless copy
+          // can borrow an earlier helper, or the position attached to `on`.
+          if (implicit) {
+            for (const key of PLACE_KEYS) {
+              if (key in lastPlace && !PLACED_BY[key]!.some(k => k in props)) props[key] = lastPlace[key]!;
+            }
+            if ('on' in props && 'on' in lastPlace && !('xz' in props) && !POS_KEYS.some(k => k in props)) {
+              for (const k of POS_KEYS) if (k in lastPlace) props[k] = lastPlace[k]!;
+            }
           }
-          // `on` centres a line without a position, so a repeated `on` takes the position of its line along.
-          const placed = 'xz' in props || POS_KEYS.some((k) => k in props);
-          for (const k of POS_KEYS) {
-            if (implicit && !placed && 'on' in place && k in lastPlace) props[k] = lastPlace[k] as Raw;
-            if ('on' in place && k in props) place[k] = props[k] as Raw;
-          }
-          if (!internal) lastPlace = place;
+          if (!internal) lastPlace = props;
           const all = parent === undefined ? props : { parent, ...props };
           if (implicit) mine.push({ op: 'add', id, like: lastAdd as string, props: all });
           else if (second.startsWith('^')) mine.push({ op: 'add', id, like: second.slice(1), props: all });
@@ -710,6 +724,10 @@ export function exec(scene: Scene | World, input: string, options: ExecOptions =
       else {
         after = scene.nodes;
         tail = `ok r${result.rev}`;
+        if (reusable && queries.length === 0 && soft.length === 0 && scene.rev === result.rev &&
+            scene.nodes.size >= 128 && scene.nodes.size <= 16384) {
+          initial = { input, library, aspect, nodes: new Map(scene.nodes) };
+        }
       }
     } else {
       fail(result.errors);

@@ -2,7 +2,8 @@ import type { Bounds, MeshType, Nodes } from '../types';
 import type { Scene } from '../scene';
 import type { Mat4, Vec3 } from '../math';
 import { lookAt, multiply, ortho, perspective } from '../math';
-import { MESH_TYPES, colorToSrgb, resolve } from '../schema';
+import { acquire, releaseIdle } from './device';
+import { colorToSrgb, resolve } from '../schema';
 import { JOINT_FLOATS, MAX_JOINTS, MotionPlan } from './motion';
 import { cameraPose, lights, type Light } from '../frame';
 import { geometryFor } from '../geometry';
@@ -84,44 +85,179 @@ export function shadowProjection(
   return { viewProj: multiply(ortho(-r, r, -r, r, 0, reach + r), lookAt(sunEye, centre)), texel: (2 * r) / SHADOW_SIZE };
 }
 
+const canvases = new WeakSet<HTMLCanvasElement>();
+const resources = new WeakMap<GPUDevice, Resources>();
+
+// All mutable view state (targets, groups, instance data and bundles) belongs
+// to the renderer. These objects depend only on the GPU device.
+class Resources {
+  readonly globalsLayout: GPUBindGroupLayout;
+  readonly shadowLayout: GPUBindGroupLayout;
+  readonly sampler: GPUSampler;
+  readonly shadowPipeline: GPURenderPipeline;
+  private readonly meshes = new Map<MeshType, MeshBuffers>();
+  private readonly pipelines = new Map<string, GPURenderPipeline>();
+  private readonly mainPipeline: (format: GPUTextureFormat, front: GPUFrontFace, count: number, mask: number) => GPURenderPipeline;
+
+  constructor(private readonly device: GPUDevice) {
+    this.sampler = device.createSampler({ compare: 'less', magFilter: 'linear', minFilter: 'linear' });
+    const globalsLayout = this.globalsLayout = device.createBindGroupLayout({
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: 'uniform', minBindingSize: FRAME_BYTES },
+        },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
+      ],
+    });
+    const shadowLayout = this.shadowLayout = device.createBindGroupLayout({
+      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform', minBindingSize: FRAME_BYTES } }],
+    });
+    const module = device.createShaderModule({ code: SHADER });
+    const layout = device.createPipelineLayout({ bindGroupLayouts: [globalsLayout] });
+    this.mainPipeline = (format, frontFace, lightCount, pointMask) =>
+      device.createRenderPipeline({
+        layout,
+        vertex: {
+          module,
+          entryPoint: 'vs',
+          buffers: [
+            {
+              arrayStride: 24,
+              attributes: [
+                { shaderLocation: 0, offset: 0, format: 'float32x3' },
+                { shaderLocation: 1, offset: 12, format: 'float32x3' },
+              ],
+            },
+            instanceLayout(false),
+          ],
+        },
+        fragment: { module, entryPoint: 'fs', targets: [{ format }], constants: { lightCount, pointMask } },
+        primitive: { topology: 'triangle-list', frontFace, cullMode: 'back' },
+        depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: true, depthCompare: 'less' },
+        multisample: { count: SAMPLE_COUNT },
+      });
+
+    // Depth only, seen from the sun. Both faces are drawn so a one-sided plane casts a shadow too.
+    this.shadowPipeline = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [shadowLayout] }),
+      vertex: {
+        module: device.createShaderModule({ code: SHADOW_SHADER }),
+        entryPoint: 'vs',
+        buffers: [
+          { arrayStride: 24, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] },
+          instanceLayout(true),
+        ],
+      },
+      primitive: { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'none' },
+      depthStencil: {
+        format: SHADOW_FORMAT,
+        depthWriteEnabled: true,
+        depthCompare: 'less',
+        depthBias: 2,
+        depthBiasSlopeScale: 2,
+      },
+    });
+  }
+
+  pipeline(format: GPUTextureFormat, front: GPUFrontFace, count: number, mask: number) {
+    const key = [format, front, count, mask].join('/');
+    let program = this.pipelines.get(key);
+    if (!program) {
+      program = this.mainPipeline(format, front, count, mask);
+      if (this.pipelines.size >= 16) this.pipelines.delete(this.pipelines.keys().next().value!);
+      this.pipelines.set(key, program);
+    }
+    return program;
+  }
+
+  mesh(type: MeshType): MeshBuffers {
+    let mesh = this.meshes.get(type);
+    if (!mesh) {
+      mesh = this.createMesh(type);
+      this.meshes.set(type, mesh);
+    }
+    return mesh;
+  }
+
+  private createMesh(type: MeshType): MeshBuffers {
+    const { device } = this;
+    const geometry = geometryFor(type);
+    const vertex = device.createBuffer({
+      size: geometry.vertices.byteLength,
+      usage: GPUBufferUsage.VERTEX,
+      mappedAtCreation: true,
+    });
+    new Float32Array(vertex.getMappedRange()).set(geometry.vertices);
+    vertex.unmap();
+    // Mapped buffers need a size that is a multiple of 4; an odd index count gets two bytes of padding.
+    const index = device.createBuffer({
+      size: Math.ceil(geometry.indices.byteLength / 4) * 4,
+      usage: GPUBufferUsage.INDEX,
+      mappedAtCreation: true,
+    });
+    new Uint16Array(index.getMappedRange()).set(geometry.indices);
+    index.unmap();
+    return { vertex, index, indexCount: geometry.indices.length };
+  }
+}
+
 export class Renderer {
   /** `now` is the clock that drives animations, in seconds. Default: time since creation. */
   static async create(canvas: HTMLCanvasElement, scene: Scene, now?: () => number): Promise<Renderer> {
     const gpu: GPU | undefined = typeof navigator === 'undefined' ? undefined : navigator.gpu;
     if (!gpu) throw new Error('WebGPU not available');
-    let adapter: GPUAdapter | null = null;
-    let device: GPUDevice;
+    if (canvases.has(canvas)) throw new Error('canvas already has a four.js renderer');
+    canvases.add(canvas);
+    let renderer: Renderer | undefined;
+    let lease: Awaited<ReturnType<typeof acquire>>;
     try {
-      adapter = await gpu.requestAdapter();
-      if (!adapter) throw new Error('no adapter');
-      device = await adapter.requestDevice();
+      lease = await acquire(gpu, () => renderer?.destroy());
     } catch {
+      canvases.delete(canvas);
       throw new Error('WebGPU not available');
     }
-    const context = canvas.getContext('webgpu');
-    if (!context) {
-      device.destroy();
-      throw new Error('WebGPU not available');
+    const { device, release } = lease;
+    let context: GPUCanvasContext | null = null;
+    try {
+      context = canvas.getContext('webgpu');
+      if (!context) throw new Error('WebGPU not available');
+      const format = gpu.getPreferredCanvasFormat();
+      context.configure({ device, format, alphaMode: 'opaque' });
+      const start = performance.now();
+      let shared = resources.get(device);
+      if (!shared) {
+        shared = new Resources(device);
+        resources.set(device, shared);
+      }
+      renderer = new Renderer(canvas, scene, device, context, format,
+        now ?? (() => (performance.now() - start) / 1000), shared, release);
+      return renderer;
+    } catch (e) {
+      canvases.delete(canvas);
+      release();
+      context?.unconfigure();
+      throw e;
     }
-    const format = gpu.getPreferredCanvasFormat();
-    context.configure({ device, format, alphaMode: 'opaque' });
-    const start = performance.now();
-    return new Renderer(canvas, scene, device, context, format, now ?? (() => (performance.now() - start) / 1000));
+  }
+
+  /** Release unused WebGPU resources immediately, skipping the idle grace period. */
+  static releaseIdleResources(): void {
+    if (typeof navigator !== 'undefined') releaseIdle(navigator.gpu);
   }
 
   private pipeline!: GPURenderPipeline;
   /** The same pass for mirrored meshes, whose front faces are clockwise. */
   private mirrorPipeline!: GPURenderPipeline;
-  private readonly mainPipeline: (front: GPUFrontFace, lightCount: number, pointMask: number) => GPURenderPipeline;
   private lightKey = -1;
   private readonly globalsBuffer: GPUBuffer;
   private readonly globalsGroup: GPUBindGroup;
   private readonly globalsData = new Float32Array(FRAME_BYTES / 4);
-  private readonly shadowPipeline: GPURenderPipeline;
   private readonly shadowTexture: GPUTexture;
   private readonly shadowView: GPUTextureView;
   private readonly shadowGroup: GPUBindGroup;
-  private readonly meshes = new Map<MeshType, MeshBuffers>();
   private motion?: MotionPlan;
   private instances?: Instances;
   private instanceBuffer: GPUBuffer | null = null;
@@ -146,46 +282,9 @@ export class Renderer {
     private readonly context: GPUCanvasContext,
     private readonly format: GPUTextureFormat,
     private readonly now: () => number,
+    private readonly shared: Resources,
+    private readonly release: () => void,
   ) {
-    const globalsLayout = device.createBindGroupLayout({
-      entries: [
-        {
-          binding: 0,
-          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-          buffer: { type: 'uniform', minBindingSize: FRAME_BYTES },
-        },
-        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
-        { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
-      ],
-    });
-    const shadowLayout = device.createBindGroupLayout({
-      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform', minBindingSize: FRAME_BYTES } }],
-    });
-    const module = device.createShaderModule({ code: SHADER });
-    const layout = device.createPipelineLayout({ bindGroupLayouts: [globalsLayout] });
-    this.mainPipeline = (frontFace, lightCount, pointMask) =>
-      device.createRenderPipeline({
-        layout,
-        vertex: {
-          module,
-          entryPoint: 'vs',
-          buffers: [
-            {
-              arrayStride: 24,
-              attributes: [
-                { shaderLocation: 0, offset: 0, format: 'float32x3' },
-                { shaderLocation: 1, offset: 12, format: 'float32x3' },
-              ],
-            },
-            instanceLayout(false),
-          ],
-        },
-        fragment: { module, entryPoint: 'fs', targets: [{ format }], constants: { lightCount, pointMask } },
-        primitive: { topology: 'triangle-list', frontFace, cullMode: 'back' },
-        depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: true, depthCompare: 'less' },
-        multisample: { count: SAMPLE_COUNT },
-      });
-
     this.globalsBuffer = device.createBuffer({
       size: FRAME_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
@@ -197,43 +296,21 @@ export class Renderer {
     });
     this.shadowView = this.shadowTexture.createView();
     this.globalsGroup = device.createBindGroup({
-      layout: globalsLayout,
+      layout: shared.globalsLayout,
       entries: [
         { binding: 0, resource: { buffer: this.globalsBuffer } },
         { binding: 1, resource: this.shadowView },
         {
           binding: 2,
-          resource: device.createSampler({ compare: 'less', magFilter: 'linear', minFilter: 'linear' }),
+          resource: shared.sampler,
         },
       ],
     });
 
-    // Depth only, seen from the sun. Both faces are drawn so a one-sided plane casts a shadow too.
-    this.shadowPipeline = device.createRenderPipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [shadowLayout] }),
-      vertex: {
-        module: device.createShaderModule({ code: SHADOW_SHADER }),
-        entryPoint: 'vs',
-        buffers: [
-          { arrayStride: 24, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] },
-          instanceLayout(true),
-        ],
-      },
-      primitive: { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'none' },
-      depthStencil: {
-        format: SHADOW_FORMAT,
-        depthWriteEnabled: true,
-        depthCompare: 'less',
-        depthBias: 2,
-        depthBiasSlopeScale: 2,
-      },
-    });
     this.shadowGroup = device.createBindGroup({
-      layout: shadowLayout,
+      layout: shared.shadowLayout,
       entries: [{ binding: 0, resource: { buffer: this.globalsBuffer } }],
     });
-
-    for (const type of MESH_TYPES) this.meshes.set(type, this.createMesh(type));
 
     this.unsubscribe = scene.onChange(() => this.requestFrame());
     if (typeof ResizeObserver === 'undefined') {
@@ -347,13 +424,9 @@ export class Renderer {
     this.motion = undefined;
     this.globalsBuffer.destroy();
     this.shadowTexture.destroy();
-    for (const mesh of this.meshes.values()) {
-      mesh.vertex.destroy();
-      mesh.index.destroy();
-    }
-    this.meshes.clear();
     this.context.unconfigure();
-    this.device.destroy();
+    canvases.delete(this.canvas);
+    this.release();
   }
 
   private requestFrame(): void {
@@ -395,27 +468,6 @@ export class Renderer {
     });
     this.colorView = this.colorTarget.createView();
     this.depthView = this.depthTarget.createView();
-  }
-
-  private createMesh(type: MeshType): MeshBuffers {
-    const { device } = this;
-    const geometry = geometryFor(type);
-    const vertex = device.createBuffer({
-      size: geometry.vertices.byteLength,
-      usage: GPUBufferUsage.VERTEX,
-      mappedAtCreation: true,
-    });
-    new Float32Array(vertex.getMappedRange()).set(geometry.vertices);
-    vertex.unmap();
-    // Mapped buffers need a size that is a multiple of 4; an odd index count gets two bytes of padding.
-    const index = device.createBuffer({
-      size: Math.ceil(geometry.indices.byteLength / 4) * 4,
-      usage: GPUBufferUsage.INDEX,
-      mappedAtCreation: true,
-    });
-    new Uint16Array(index.getMappedRange()).set(geometry.indices);
-    index.unmap();
-    return { vertex, index, indexCount: geometry.indices.length };
   }
 
   private instanceReady = false;
@@ -462,8 +514,8 @@ export class Renderer {
     for (let i = 0; i < lamps.length; i++) if (lamps[i]!.point) mask |= 1 << i;
     const key = (lamps.length << MAX_LIGHTS) | mask;
     if (this.lightKey === key) return;
-    this.pipeline = this.mainPipeline('ccw', lamps.length, mask);
-    this.mirrorPipeline = this.mainPipeline('cw', lamps.length, mask);
+    this.pipeline = this.shared.pipeline(this.format, 'ccw', lamps.length, mask);
+    this.mirrorPipeline = this.shared.pipeline(this.format, 'cw', lamps.length, mask);
     this.lightKey = key;
     this.draws = undefined;
   }
@@ -494,12 +546,12 @@ export class Renderer {
     let pipeline: GPURenderPipeline | undefined;
     let bound: MeshBuffers | undefined;
     for (const batch of batches) {
-      const wanted = shadow ? this.shadowPipeline : batch.mirrored ? this.mirrorPipeline : this.pipeline;
+      const wanted = shadow ? this.shared.shadowPipeline : batch.mirrored ? this.mirrorPipeline : this.pipeline;
       if (pipeline !== wanted) {
         pipeline = wanted;
         pass.setPipeline(wanted);
       }
-      const mesh = this.meshes.get(batch.type)!;
+      const mesh = this.shared.mesh(batch.type);
       if (bound !== mesh) {
         bound = mesh;
         pass.setVertexBuffer(0, mesh.vertex);

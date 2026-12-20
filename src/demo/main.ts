@@ -273,6 +273,17 @@ window.four = {
   },
 };
 
+// Request WebGPU before parsing the initial example. Device negotiation
+// can proceed while the editable scene is being built.
+const opening = Renderer.create(canvas, scene, now);
+let closed = false;
+window.addEventListener('pagehide', event => {
+  if (event.persisted) return;
+  closed = true;
+  renderer?.destroy();
+  Renderer.releaseIdleResources();
+});
+
 if (live === undefined) {
   buttons.push(...examples.querySelectorAll<HTMLButtonElement>('button[data-example]'));
   examples.hidden = false;
@@ -310,8 +321,13 @@ if (live === undefined) {
 }
 updateStatus();
 
-Renderer.create(canvas, scene, now).then(
+opening.then(
   (r) => {
+    if (closed) {
+      r.destroy();
+      Renderer.releaseIdleResources();
+      return;
+    }
     renderer = r;
     r.render();
   },

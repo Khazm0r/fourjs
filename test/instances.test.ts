@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { Scene, exec, bounds } from '../src';
+import { Scene, exec, bounds, isVisible, shapeMatrix, worldMatrix, type SceneNode } from '../src';
 import { animationFrame } from '../src/anim';
 import { lights } from '../src/frame';
+import { multiply, normalMatrix } from '../src/math';
+import { colorToLinear, MESH_TYPES, resolve } from '../src/schema';
 import { INSTANCE_FLOATS, instanceLayout, packInstances } from '../src/render/instances';
 
 function scene(commands: string): Scene {
@@ -11,6 +13,39 @@ function scene(commands: string): Scene {
 }
 
 describe('WebGPU instances', () => {
+  it('matches fully resolved per-node transforms, defaults and material order after reparenting', () => {
+    const s = scene(`+first sphere; +body group @.17,4,-3 rx23.3 rz-54 scale=1,-1.34,.3
+      +body/upper group y2.05 ry73.2 scale=.83,1.3,-1; +upper/arm cone x1.1 ry19.4
+      +arm/lens camera; +lens/sun light; +sun/hidden box visible=0; +sun/b box
+      +sun/w wedge 2 3 4 rise=-z; +sun/p prism 3 1 4 ridge=x; +sun/pad plane
+      +sun/tube cylinder; +sun/other sphere #123 metal=.82; +sun/c box #123 rough=.32
+      +sun/proto group prefab=1; +proto/inactive sphere; +hidden/off wedge; =first parent=sun`);
+    const all = new Map([...s.nodes].map(([id, n]) => [id, { ...n, props: resolve(n) }]));
+    const expected = MESH_TYPES.flatMap(type =>
+      [...all.values()].filter(n => n.type === type && isVisible(all, n.id)));
+    const { data, count } = packInstances(s.nodes, true, new Float32Array(0));
+    expect(count).toBe(9);
+    expect(count).toBe(expected.length);
+    expected.forEach((n, i) => {
+      const m = multiply(worldMatrix(all, n.id), shapeMatrix(n));
+      const rgb = colorToLinear(n.props['color'] as string);
+      const row = new Float32Array([...m, ...normalMatrix(m), ...rgb, 1, n.props['metal'] as number, n.props['rough'] as number]);
+      expect(data.subarray(i * INSTANCE_FLOATS, i * INSTANCE_FLOATS + row.length)).toEqual(row);
+    });
+  });
+
+  it('handles incomplete and cyclic maps supplied outside Scene like the spatial queries', () => {
+    const nodes = new Map<string, SceneNode>([
+      ['box', { id: 'box', type: 'box', props: { parent: 'a', pos: [1, 0, 0] } }],
+      ['a', { id: 'a', type: 'group', props: { parent: 'box', pos: [2, 0, 0] } }],
+      ['orphan', { id: 'orphan', type: 'box', props: { parent: 'missing' } }],
+    ]);
+    const { data, count } = packInstances(nodes, true, new Float32Array(0));
+    expect(count).toBe(2);
+    expect(data[12]).toBe(3);
+    expect(data[INSTANCE_FLOATS + 12]).toBe(0);
+  });
+
   it('uses the same model columns for the main and shadow passes', () => {
     const main = instanceLayout(false);
     const shadow = instanceLayout(true);

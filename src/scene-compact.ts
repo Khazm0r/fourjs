@@ -51,6 +51,8 @@ function shorten(line: string): string {
 /** Re-run a batch in isolation, optionally from the current revision. Compare
  * all stored nodes in order as well as replies (including spatial queries). */
 export function compactScene(input: string, options: ExecOptions & { scene?: Scene } = {}): CompactResult {
+  // Verification must run the parser on both inputs independently.
+  options = { ...options, cache: false };
   const source = input.trim().replace(/\r\n/g, '\n');
   const original = options.scene?.fork() ?? new Scene();
   const reply = exec(original, source, options);

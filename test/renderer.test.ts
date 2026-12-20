@@ -11,12 +11,12 @@ async function record(scene: Scene) {
   const texture = { createView: () => ({}), destroy: () => {} };
   const device = {
     limits: { maxTextureDimension2D: 8192 },
-    createTexture: ({ size }: { size: object }) => ({ ...texture, ...size }),
+    createTexture: vi.fn(({ size }: { size: object }) => ({ ...texture, ...size })),
     createBuffer: ({ size, usage }: GPUBufferDescriptor) => ({
       usage, destroy: () => {}, getMappedRange: () => new ArrayBuffer(size), unmap: () => {},
     }),
     createBindGroupLayout: () => ({}),
-    createBindGroup: () => ({}),
+    createBindGroup: vi.fn(() => ({})),
     createPipelineLayout: () => ({}),
     createRenderPipeline: vi.fn((_desc: GPURenderPipelineDescriptor) => ({})),
     createShaderModule: () => ({}),
@@ -46,10 +46,10 @@ async function record(scene: Scene) {
       },
       submit: () => {},
     },
-    destroy: () => {},
+    destroy: vi.fn(),
   };
   vi.stubGlobal('navigator', { gpu: {
-    requestAdapter: async () => ({ requestDevice: async () => device }),
+    requestAdapter: vi.fn(async () => ({ requestDevice: async () => device })),
     getPreferredCanvasFormat: () => 'bgra8unorm',
   } });
   vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2 });
@@ -73,9 +73,47 @@ async function record(scene: Scene) {
   return { renderer, canvas, draw, frames, device };
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  Renderer.releaseIdleResources();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 describe('WebGPU frame reuse', () => {
+  it('shares only immutable resources and releases the last idle device', async () => {
+    vi.useFakeTimers();
+    const scene = new Scene();
+    exec(scene, '+orb sphere');
+    const { renderer, canvas, draw, device } = await record(scene);
+    draw(0);
+    expect(device.createRenderPipeline).toHaveBeenCalledTimes(3);
+    const other = { ...canvas } as unknown as HTMLCanvasElement;
+    const second = await Renderer.create(other, scene);
+    second.render();
+    expect(device.createBindGroup).toHaveBeenCalledTimes(4);
+    expect(device.createTexture).toHaveBeenCalledTimes(6);
+    expect(device.createRenderPipeline).toHaveBeenCalledTimes(3);
+    expect(navigator.gpu.requestAdapter).toHaveBeenCalledTimes(1);
+    await expect(Renderer.create(other, scene)).rejects.toThrow('already');
+    await expect(Renderer.create({ getContext: () => null } as unknown as HTMLCanvasElement, scene))
+      .rejects.toThrow('WebGPU');
+    renderer.destroy();
+    renderer.destroy();
+    Renderer.releaseIdleResources();
+    vi.advanceTimersByTime(6000);
+    expect(device.destroy).not.toHaveBeenCalled();
+    second.render();
+    second.destroy();
+    vi.advanceTimersByTime(4000);
+    const third = await Renderer.create(other, scene);
+    vi.advanceTimersByTime(3000);
+    third.render();
+    expect(navigator.gpu.requestAdapter).toHaveBeenCalledTimes(1);
+    expect(device.destroy).not.toHaveBeenCalled();
+    third.destroy();
+    vi.advanceTimersByTime(5000);
+    expect(device.destroy).toHaveBeenCalledTimes(1);
+  });
   it('replays bundles and only replaces the light program when the light layout changes', async () => {
     const s = new Scene();
     expect(exec(s, '+orb sphere; +lamp light; +spin anim orb ry 0 360 2')).toBe('ok r1');

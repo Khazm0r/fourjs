@@ -2,7 +2,7 @@
 
 import { matrices, transformPoint } from './math';
 import type { Matrix, Vec3 } from './math';
-import { resolve, MESH_TYPES } from './schema';
+import { MESH_TYPES } from './schema';
 import type { Bounds, Nodes, SceneNode, Value } from './types';
 
 const ONE: Vec3 = [1, 1, 1];
@@ -29,7 +29,8 @@ function parentOf(node: SceneNode): string | undefined {
 
 /** Scale that turns the unit geometry into this mesh. 1,1,1 for nodes without geometry. */
 export function shapeScale(node: SceneNode): Vec3 {
-  const p = resolve(node);
+  // The numeric fallbacks below already supply the schema defaults.
+  const p = node.props;
   switch (node.type) {
     case 'box':
     case 'wedge':
@@ -60,7 +61,7 @@ function transforms<T extends Matrix>(ArrayType: new (length: number) => T) {
 
   function localMatrix(node: SceneNode): T | null {
     if (!isMesh(node) && node.type !== 'group') return null;
-    const p = resolve(node);
+    const p = node.props;
     return compose(vec3(p['pos'], ZERO), vec3(p['rot'], ZERO), vec3(p['scale'], ONE));
   }
 

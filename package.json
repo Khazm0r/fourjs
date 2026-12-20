@@ -15,6 +15,7 @@
     "bench:scenes": "vite-node bench/scene-tokens.ts",
     "bench:04": "vite-node bench/v04.ts",
     "bench:05": "vite-node bench/v05.ts",
+    "compile:scene": "vite-node bench/compile-scene.ts",
     "bench:worlds": "vite-node bench/worlds.ts",
     "bench:runtime": "vite-node bench/runtime.ts",
     "bench:highlands": "vite-node bench/highlands.ts",

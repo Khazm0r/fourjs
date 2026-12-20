@@ -2,7 +2,7 @@
 
 export { version as VERSION } from '../package.json';
 export { Scene } from './scene';
-export { exec, diffNodes, dump } from './lang';
+export { exec, clearSceneCache, diffNodes, dump } from './lang';
 export { Renderer } from './render/renderer';
 export { shapeScale, shapeMatrix, unitHalf, solidIds, worldMatrix, isVisible, isPrefab, bounds, childrenOf } from './query';
 export { cameraAxes, isMirrored } from './math';

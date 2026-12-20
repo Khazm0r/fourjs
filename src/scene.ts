@@ -1,4 +1,4 @@
-import { MAX_LIGHTS, MESH_TYPES, TYPES, checkRange, checkStep, coerce, formatNum, isDefault, resolve, suggest } from './schema';
+import { MAX_LIGHTS, MESH_TYPES, TYPES, checkRange, checkStep, coerce, formatNum, resolve, round4, suggest } from './schema';
 import { bounds, childIndex, descendants, indexChild, isVisible, shapeScale, unitHalf, worldMatrix } from './query';
 import { cameraAxes, halfFrustum, invert, transformDir, transformPoint } from './math';
 import type { Vec3 } from './math';
@@ -37,7 +37,22 @@ function article(word: string): string {
 
 function makeNode(id: string, type: NodeType, props: Props): SceneNode {
   for (const v of Object.values(props)) if (Array.isArray(v)) Object.freeze(v);
+  return freezeNode(id, type, props);
+}
+
+/** When only parent or target changes the source vectors are already frozen. */
+function freezeNode(id: string, type: NodeType, props: Props): SceneNode {
   return Object.freeze({ id, type, props: Object.freeze(props) });
+}
+
+// Only used immediately after coerce, with canonical defaults from TYPES.
+// Numbers are already rounded, colors shortened and vectors expanded.
+function isNormalizedDefault(spec: PropSpec, value: Value): boolean {
+  const def = spec.def;
+  if (value === def) return true;
+  if (typeof value !== 'object' || typeof def !== 'object') return false;
+  for (let i = 0; i < def.length; i++) if (value[i] !== def[i]) return false;
+  return true;
 }
 
 function noNode(draft: Draft, id: string): string {
@@ -86,12 +101,12 @@ function applyProps(
   const specs = TYPES[type];
   const props: Props = { ...base };
   const errors: string[] = [];
-  const helpers: Record<string, Raw> = {};
-  const hadPos = Object.keys(raw).some((k) => k === 'pos' || k.startsWith('pos.'));
-  for (const key of Object.keys(raw)) {
+  let helpers: Record<string, Raw> | undefined;
+  const keys = Object.keys(raw);
+  for (const key of keys) {
     const value = raw[key] as Raw;
     if (has(HELPERS, key) && HELPERS[key]?.(type)) {
-      helpers[key] = value;
+      (helpers ??= {})[key] = value;
       continue;
     }
     try {
@@ -121,17 +136,20 @@ function applyProps(
       } else {
         next = coerce(spec, value, name);
       }
-      if (next === undefined || isDefault(spec, next)) delete props[name];
+      if (next === undefined || isNormalizedDefault(spec, next)) delete props[name];
       else props[name] = next;
     } catch (e) {
       errors.push(e instanceof Error ? e.message : String(e));
     }
   }
   // Helpers run last, so they see the size and scale given in the same line.
-  try {
-    if (Object.keys(helpers).length) applyHelpers(batch, id, type, props, helpers, aspect, hadPos);
-  } catch (e) {
-    errors.push(e instanceof Error ? e.message : String(e));
+  if (helpers) {
+    const hadPos = keys.some(k => k === 'pos' || k.startsWith('pos.'));
+    try {
+      applyHelpers(batch, id, type, props, helpers, aspect, hadPos);
+    } catch (e) {
+      errors.push(e instanceof Error ? e.message : String(e));
+    }
   }
   return errors.length === 0 ? { props } : { props, error: errors.join(' | ') };
 }
@@ -179,7 +197,7 @@ function applyHelpers(
     const pos = ((props['pos'] ?? spec.def) as readonly number[]).slice();
     change(pos);
     const next = coerce(spec, pos, 'pos');
-    if (isDefault(spec, next)) delete props['pos'];
+    if (isNormalizedDefault(spec, next)) delete props['pos'];
     else props['pos'] = next;
   };
   // A helper measures the node as an anim poses it, so a stored value for a number the anim drives would mean nothing.
@@ -319,7 +337,7 @@ function applyHelpers(
     const set = (key: string, value: Raw): void => {
       const spec = TYPES[type][key] as PropSpec;
       const next = coerce(spec, value, key);
-      if (isDefault(spec, next)) delete props[key];
+      if (isNormalizedDefault(spec, next)) delete props[key];
       else props[key] = next;
     };
     // Keep short replies when centimetre precision is enough. Compare the
@@ -443,55 +461,48 @@ class DraftIndex {
   }
 }
 
-/**
- * Copies everything below `srcId` under `dstId`, and the animations that drive the copied nodes.
- * `ownTarget` says the line gave the copy a `target` itself, which is then left alone.
- */
-function copySubtree(batch: Batch, srcId: string, dstId: string, ownTarget: boolean): string | undefined {
+/** One layout has a stable source tree. Derive relative names and track
+ * order once, keeping the collision check against the live draft per copy. */
+function planCopy(batch: Batch, srcId: string, tree: ReadonlySet<string>) {
   const { nodes: draft, index } = batch;
-  const renamed = new Map<string, string>([[srcId, dstId]]);
-  // The source of every id this copy made, to name both sides when two sources get the same id.
-  const made = new Map<string, string>();
-  const clash = (from: SceneNode, newId: string, role: string): string => {
-    const twin = made.get(newId);
-    if (twin !== undefined) return `cannot copy '${srcId}': '${twin}' and '${from.id}' would both become '${newId}'; rename one`;
-    return `cannot copy '${srcId}': its ${role} '${from.id}' would become '${newId}', which exists; rename one`;
-  };
-  // `src_x` becomes `dst_x`, so a copy of a copy does not pile up prefixes.
-  const rename = (name: string): string => `${dstId}_${name.startsWith(`${srcId}_`) ? name.slice(srcId.length + 1) : name}`;
-  for (const id of descendants(index.children, [srcId])) {
-    if (id === srcId) continue;
-    const child = draft.get(id)!;
-    const newId = rename(id);
-    if (draft.has(newId)) return clash(child, newId, 'child');
-    const parent = renamed.get(parentOf(child)!)!;
-    const clone = makeNode(newId, child.type, { ...child.props, parent });
-    batch.add(clone);
-    made.set(newId, id);
-    renamed.set(id, newId);
-  }
-  // A copied anim that drives a node below itself drives the copy of that node.
-  const copy = draft.get(dstId);
-  const driven = copy?.props['target'];
-  const inner = copy?.type === 'anim' && !ownTarget && typeof driven === 'string' ? renamed.get(driven) : undefined;
-  if (copy && inner !== undefined) draft.set(dstId, makeNode(dstId, 'anim', { ...copy.props, target: inner }));
-  // Look up only the source subtree's tracks. Scanning every earlier copy's
-  // animations made generating a forest of animated trees quadratic.
+  const prefix = srcId + '_';
+  // src_x becomes dst_x, so copying a copy never accumulates prefixes.
+  const suffix = (id: string) => id === srcId ? '' : id.startsWith(prefix) ? id.slice(srcId.length) : '_' + id;
+  const entries: { node: SceneNode; name: string; ref: string; track: boolean }[] = [];
   const animations: SceneNode[] = [];
-  for (const id of renamed.keys()) {
-    for (const a of index.tracks.get(id) ?? []) if (!renamed.has(a.id)) animations.push(a);
+  for (const id of tree) {
+    if (id !== srcId) {
+      const node = draft.get(id)!;
+      entries.push({ node, name: suffix(id), ref: suffix(parentOf(node)!), track: false });
+    }
+    for (const a of index.tracks.get(id) ?? []) if (!tree.has(a.id)) animations.push(a);
   }
+  const lastChild = entries.at(-1);
+  const src = draft.get(srcId)!;
+  const driven = src.props['target'];
+  const inner = src.type === 'anim' && typeof driven === 'string' && tree.has(driven) ? suffix(driven) : undefined;
   if (animations.length > 1) animations.sort((a, b) => index.trackOrder.get(a.id)! - index.trackOrder.get(b.id)!);
-  for (const a of animations) {
-    const target = a.props['target'];
-    const to = renamed.get(target as string)!;
-    const newId = rename(a.id);
-    if (draft.has(newId)) return clash(a, newId, 'anim');
-    const clone = makeNode(newId, 'anim', { ...a.props, target: to });
-    batch.add(clone);
-    made.set(newId, a.id);
+  for (const node of animations) {
+    entries.push({ node, name: suffix(node.id), ref: suffix(node.props['target'] as string), track: true });
   }
-  return undefined;
+  return (dstId: string, ownTarget = false): string | undefined => {
+    for (const entry of entries) {
+      const { node, name, ref, track } = entry;
+      const id = dstId + name;
+      if (draft.has(id)) {
+        const twin = entries.find(e => e.name === name)!;
+        if (twin !== entry) return `cannot copy '${srcId}': '${twin.node.id}' and '${node.id}' would both become '${id}'; rename one`;
+        return `cannot copy '${srcId}': its ${track ? 'anim' : 'child'} '${node.id}' would become '${id}', which exists; rename one`;
+      }
+      const props = track ? { ...node.props, target: dstId + ref } : { ...node.props, parent: dstId + ref };
+      batch.add(freezeNode(id, node.type, props));
+      // An anim driving a descendant follows its copy unless overridden.
+      if (inner !== undefined && !ownTarget && entry === lastChild) {
+        draft.set(dstId, { id: dstId, type: 'anim', props: { ...src.props, target: dstId + inner } });
+      }
+    }
+    return undefined;
+  };
 }
 
 /** An anim must drive a node that can move, name a number it really has, and stay inside that number's range. */
@@ -599,10 +610,11 @@ function layout(batch: Batch, op: LayoutOp, aspect: number): string | undefined 
       return 'palette needs a mesh or part=child naming a mesh in the source';
     }
   }
-  const baseScale = resolve(source)['scale'] as unknown as Vec3;
+  const resolved = resolve(source);
+  const baseScale = resolved['scale'] as unknown as Vec3;
 
   // Copies retain animation tracks. Refuse a layout a track would immediately undo.
-  const pos = resolve(source)['pos'] as unknown as Vec3;
+  const pos = resolved['pos'] as unknown as Vec3;
   const heightKey = source.type === 'cylinder' || source.type === 'cone' ? 'h' : 'size.y';
   for (const a of index.tracks.get(id) ?? []) {
     const path = a.props['prop'];
@@ -616,18 +628,43 @@ function layout(batch: Batch, op: LayoutOp, aspect: number): string | undefined 
   }
 
   // Move the original last, keeping a stable source for all independent copies.
+  const copy = perCopy > 1 && plan.length > Number(reuse) ? planCopy(batch, id, tree) : undefined;
   const place = (i: number, original: boolean): string | undefined => {
     const p = plan[i]!;
+    // For ordinary repetitions the placement engine already supplies numeric
+    // coordinates. The source and its parent are valid and the generated id
+    // is a valid, non-reserved suffix of its source. Preserve the general
+    // edit path for overrides, explicit names and non-finite diagnostics.
+    const name = original ? id : p.name ?? `${prefix}_${reuse ? i : i + 1}`;
+    if (reuse && !original && p.name === undefined && p.factor === undefined && p.height === undefined &&
+        p.color === undefined && !batch.nodes.has(name) && p.pos.every(Number.isFinite) &&
+        (p.yaw === undefined || Number.isFinite(p.yaw))) {
+      const placed = { ...source.props };
+      const xyz = [round4(p.pos[0]), round4(p.pos[1]), round4(p.pos[2])];
+      if (xyz[0] || xyz[1] || xyz[2]) placed['pos'] = Object.freeze(xyz);
+      else delete placed['pos'];
+      if (p.yaw !== undefined) {
+        const rot = resolved['rot'] as readonly number[];
+        // A component edit rounds the component and then the whole vector.
+        const angles = [round4(rot[0]!), round4(round4(p.yaw)), round4(rot[2]!)];
+        if (angles[0] || angles[1] || angles[2]) placed['rot'] = Object.freeze(angles);
+        else delete placed['rot'];
+      }
+      batch.add(freezeNode(name, source.type, placed));
+      const problem = copy?.(name);
+      if (problem) return problem;
+      if (batch.index.lights > MAX_LIGHTS) return `at most ${MAX_LIGHTS} lights`;
+      return;
+    }
     const values: Record<string, Raw> = { pos: p.pos };
     if (p.yaw !== undefined) values['rot.y'] = p.yaw;
     if (p.height !== undefined) values[heightKey] = p.height;
     if (parent !== undefined) values['parent'] = parent;
     if (p.factor !== undefined) values['scale'] = baseScale.map(v => v * p.factor!);
     if (p.color !== undefined && part === undefined) values['color'] = p.color;
-    const name = original ? id : p.name ?? `${prefix}_${reuse ? i : i + 1}`;
     const problem = original
       ? applyOp(batch, { op: 'set', id, props: values }, aspect)
-      : applyOp(batch, { op: 'add', id: name, like: id, props: values }, aspect);
+      : applyOp(batch, { op: 'add', id: name, like: id, props: values }, aspect, copy);
     if (problem || part === undefined || p.color === undefined) return problem;
     const suffix = target.startsWith(id + '_') ? target.slice(id.length + 1) : target;
     const mesh = original || target === id ? (original ? target : name) : `${name}_${suffix}`;
@@ -640,7 +677,7 @@ function layout(batch: Batch, op: LayoutOp, aspect: number): string | undefined 
   return reuse ? place(0, true) : undefined;
 }
 
-function applyOp(batch: Batch, op: Exclude<Op, { op: 'del' }>, aspect: number): string | undefined {
+function applyOp(batch: Batch, op: Exclude<Op, { op: 'del' }>, aspect: number, copy?: ReturnType<typeof planCopy>): string | undefined {
   const draft = batch.nodes;
   switch (op.op) {
     case 'grid':
@@ -684,14 +721,17 @@ function applyOp(batch: Batch, op: Exclude<Op, { op: 'del' }>, aspect: number): 
       let copyProblem: string | undefined;
       if (op.like !== undefined) {
         const index = batch.index;
-        // Reserve the root before descendants, but index it only once its overrides are known.
-        draft.set(id, makeNode(id, type as NodeType, { ...base }));
-        if (index.children.has(op.like) || index.tracks.has(op.like)) {
-          copyProblem = copySubtree(batch, op.like, id, op.props !== undefined && has(op.props, 'target'));
+        // Reserve insertion order with the source props. This private placeholder
+        // is always replaced by a frozen, indexed node after applying overrides.
+        draft.set(id, { id, type: type as NodeType, props: base });
+        if (copy) copyProblem = copy(id);
+        else if (index.children.has(op.like) || index.tracks.has(op.like)) {
+          const tree = descendants(index.children, [op.like]);
+          copyProblem = planCopy(batch, op.like, tree)(id, op.props !== undefined && has(op.props, 'target'));
+          if (type === 'anim') base = draft.get(id)!.props;
         }
       }
-      // The copy step may have pointed a copied anim at its copied target, so start from the node as it is now.
-      const res = applyProps(batch, id, type as NodeType, draft.get(id)?.props ?? base, op.props ?? {}, aspect);
+      const res = applyProps(batch, id, type as NodeType, base, op.props ?? {}, aspect);
       const added = makeNode(id, type as NodeType, res.props);
       batch.add(added);
       if (res.error !== undefined || copyProblem !== undefined) return res.error ?? copyProblem;
@@ -754,6 +794,16 @@ export function draftEdits(nodes: Nodes, ops: readonly Op[], aspect: number):
   return { ok: true, nodes: draft };
 }
 
+// Internal handoff from the command parser. Only a previously validated
+// initial revision may enter here. Keep this out of the public entry point.
+export const replayInitial = Symbol('replayInitial');
+const root = makeNode('scene', 'scene', {});
+
+/** JS consumers can cast away ReadonlyMap. Don't cache a modified root. */
+export function isInitial(scene: Scene): boolean {
+  return scene.rev === 0 && scene.nodes.size === 1 && scene.nodes.get('scene') === root;
+}
+
 export class Scene {
   private history: Revision[];
   private cursor = 0;
@@ -761,7 +811,7 @@ export class Scene {
   private listeners = new Set<() => void>();
 
   constructor() {
-    const nodes: Draft = new Map([['scene', makeNode('scene', 'scene', {})]]);
+    const nodes: Draft = new Map([['scene', root]]);
     this.history = [{ rev: 0, nodes }];
   }
 
@@ -796,9 +846,19 @@ export class Scene {
     if (ops.length === 0) return { ok: true, rev: this.rev };
     const result = draftEdits(this.nodes, ops, aspect);
     if (!result.ok) return result;
+    return this.commit(result.nodes);
+  }
+
+  /** @internal Reuse frozen nodes but never share a mutable Map or history. */
+  [replayInitial](nodes: Nodes | readonly (readonly [string, SceneNode])[]): number {
+    if (this.rev !== 0) throw new Error('expected an empty scene');
+    return this.commit(new Map(nodes)).rev;
+  }
+
+  private commit(nodes: Nodes): { ok: true; rev: number } {
     const rev = ++this.counter;
     this.history.length = this.cursor + 1;
-    this.history.push({ rev, nodes: result.nodes });
+    this.history.push({ rev, nodes });
     if (this.history.length > MAX_REVISIONS) this.history.splice(0, this.history.length - MAX_REVISIONS);
     this.cursor = this.history.length - 1;
     this.notify();

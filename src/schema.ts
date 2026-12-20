@@ -160,7 +160,7 @@ const NUM_RE = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
 const HEX_RE = /^#([0-9a-f]{3}|[0-9a-f]{6})$/;
 
 /** Rounds to the 4 decimals the text format can express, and never yields -0. */
-function round4(n: number): number {
+export function round4(n: number): number {
   const r = Math.round(n * 1e4) / 1e4;
   return Number.isFinite(r) ? r + 0 : n;
 }

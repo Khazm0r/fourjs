@@ -32,14 +32,21 @@ export function shortProp(token: string): string | undefined {
 export function expandProps(type: string | undefined, tokens: string[], errors: string[]): string[] {
   if (tokens.every((t) => t.includes('='))) return tokens;
   const fields = type && Object.hasOwn(FIELDS, type) ? FIELDS[type]! : [];
-  const named = new Set(tokens.filter((t) => t.includes('=')).map((t) => t.split('=', 1)[0]));
+  // Batches generate many small positional lists. Reuse this caller-owned
+  // slice for the expanded properties and avoid intermediate filter arrays.
+  const named = new Set<string>();
+  for (const t of tokens) {
+    const eq = t.indexOf('=');
+    if (eq >= 0) named.add(t.slice(0, eq));
+  }
   let index = 0;
-  return tokens.map((token) => {
-    if (token.includes('=')) return token;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (token.includes('=')) continue;
     let prop = type === 'anim' ? undefined : shortProp(token);
     if (prop === undefined) {
       const field = fields[index];
-      if (!field || (type !== 'anim' && !/^[+\-.\d]/.test(token))) return token;
+      if (!field || (type !== 'anim' && !/^[+\-.\d]/.test(token))) continue;
       index++;
       const value = field === 'prop' && /^[rs]?[xyz]$/.test(token) ? axis(token) : token;
       prop = field + '=' + value;
@@ -47,6 +54,7 @@ export function expandProps(type: string | undefined, tokens: string[], errors: 
     const key = prop.slice(0, prop.indexOf('='));
     if (named.has(key)) errors.push('duplicate ' + key);
     named.add(key);
-    return prop;
-  });
+    tokens[i] = prop;
+  }
+  return tokens;
 }

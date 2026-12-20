@@ -1,5 +1,9 @@
 # four.js 0.5
 
+The [startup guide](docs/startup.md) covers repeated scene loads, optional
+build-time compilation, sharing WebGPU resources, and separate timings
+for fresh browsers and subsequent openings.
+
 Open [Aurelia](examples/aurelia.four) at `/?example=aurelia` after `npm run dev`.
 The astronomical clock has 2,159 parts and 12 moving assemblies. Each part
 remains editable. The renderer keeps their geometry resident and uploads

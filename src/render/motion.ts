@@ -1,14 +1,15 @@
 import { animationFrame } from '../anim';
-import { isMirrored, multiply, normalMatrix, type Mat4 } from '../math';
+import { isMirrored, normalMatrix, type Mat4 } from '../math';
 import { extendMeshBounds, isPrefab, localMatrix, shapeMatrix } from '../query';
 import { resolve } from '../schema';
-import type { Bounds, MeshType, Nodes, SceneNode } from '../types';
-import { INSTANCE_FLOATS, packInstances, type Batch, type Instances } from './instances';
+import type { Nodes, SceneNode } from '../types';
+import {
+  INSTANCE_FLOATS, affine, emptyExtent as empty, finishExtent as finish, includeSolids, packInstances,
+  type Batch, type DrivenSlot, type Extent, type Instances,
+} from './instances';
 
-type Extent = { min: [number, number, number]; max: [number, number, number] };
-const empty = (): Extent => ({ min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] });
+type Slot = DrivenSlot<Driver>;
 const copy = (a: Extent): Extent => ({ min: [...a.min], max: [...a.max] });
-const finish = (a: Extent): Bounds | null => a.min[0] > a.max[0] ? null : a;
 
 interface Driver {
   id: string;
@@ -49,28 +50,6 @@ function contained(world: Mat4, local: Extent, fixed: Extent): boolean {
     if (lo - pad <= fixed.min[k]! || hi + pad >= fixed.max[k]!) return false;
   }
   return true;
-}
-
-interface Slot {
-  type: MeshType;
-  driver: Driver;
-  // The unchanging chain below the nearest animated node, excluding mesh size.
-  relative?: Mat4;
-  shape: Mat4;
-  model: Mat4;
-  normal: Mat4;
-  mirrored: boolean;
-}
-
-/** Affine out = a * b, in the same float32 order as worldMatrix. May overwrite b. */
-function affine(out: Mat4, a: Mat4, b: Mat4) {
-  for (let i = 0; i < 16; i += 4) {
-    const x = b[i]!, y = b[i + 1]!, z = b[i + 2]!, w = b[i + 3]!;
-    out[i]     = a[0]! * x + a[4]! * y + a[8]!  * z + a[12]! * w;
-    out[i + 1] = a[1]! * x + a[5]! * y + a[9]!  * z + a[13]! * w;
-    out[i + 2] = a[2]! * x + a[6]! * y + a[10]! * z + a[14]! * w;
-    out[i + 3] = w;
-  }
 }
 
 /** A delayed animation can start with the opposite scale sign. Preserve draw
@@ -147,30 +126,14 @@ export class MotionPlan {
     this.slots.length = this.ranges.length = 0;
     this.shadows = shadows;
     if (!this.drivers.size) return packInstances(this.source, shadows, previous);
-    return packInstances(this.source, false, previous, (node, slot, model, data) => {
-      let root: SceneNode | undefined = node;
-      while (root && !this.drivers.has(root.id)) root = this.source.get(root.props['parent'] as string);
-      if (!root) {
-        if (shadows) {
-          const box = node.type === 'plane' ? this.planes : this.solids;
-          extendMeshBounds(node.type, model, box.min, box.max);
-        }
-        return;
-      }
-      let relative: Mat4 | undefined;
-      for (let n = node; n !== root; n = this.source.get(n.props['parent'] as string)!) {
-        const local = localMatrix(n);
-        if (local) relative = relative ? multiply(local, relative) : local;
-      }
-      const offset = slot * INSTANCE_FLOATS;
-      this.slots.push({
-        type: node.type as MeshType, driver: this.drivers.get(root.id)!, relative, shape: shapeMatrix(node),
-        model: data.subarray(offset, offset + 16), normal: data.subarray(offset + 16, offset + 32),
-        mirrored: isMirrored(model),
-      });
-      const last = this.ranges.at(-1);
-      if (last && last.first + last.count === slot) last.count++;
-      else this.ranges.push({ first: slot, count: 1 });
+    return packInstances(this.source, shadows, previous, {
+      drivers: this.drivers, solids: this.solids, planes: this.planes,
+      add: (index, slot) => {
+        this.slots.push(slot);
+        const last = this.ranges.at(-1);
+        if (last && last.first + last.count === index) last.count++;
+        else this.ranges.push({ first: index, count: 1 });
+      },
     });
   }
 
@@ -236,11 +199,7 @@ export class MotionPlan {
     if (this.paletteFloats) this.updatePalette(solids, planes);
     else this.updateSparse(instances, sampled, solids, planes);
     instances.solids = finish(solids);
-    for (let k = 0; k < 3; k++) {
-      planes.min[k] = Math.min(planes.min[k]!, solids.min[k]!);
-      planes.max[k] = Math.max(planes.max[k]!, solids.max[k]!);
-    }
-    instances.casters = finish(planes);
+    instances.casters = includeSolids(planes, solids);
     return !!this.slots.length;
   }
 

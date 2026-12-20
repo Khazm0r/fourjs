@@ -13,6 +13,26 @@ function scene(src: string): Scene {
 }
 
 describe('bottom and on', () => {
+  it('uses the animated parents and current dimensions of both meshes throughout a batch', () => {
+    const s = scene(`+lift group; +lift/base box
+      +raise anim target=lift prop=pos.y from=3 to=5
+      +grow anim target=base prop=size.y from=4 to=6
+      +rig group; +stretch anim target=rig prop=scale.y from=2 to=1
+      +rig/b box on=base; +rig/c sphere r=.75 on=b`);
+    expect(exec(s, 'bounds base b c')).toBe(
+      'base min=-.5,1,-.5 max=.5,5,.5\nb min=-.5,5,-.5 max=.5,7,.5\nc min=-.75,7,-.75 max=.75,10,.75',
+    );
+    expect(exec(s, '=b on=base; =raise from=6; =b size.y=2 on=base; -grow; =c on=base; bounds b c'))
+      .toBe('b min=-.5,8,-.5 max=.5,12,.5\nc min=-.75,6.5,-.75 max=.75,9.5,.75\nok r2');
+  });
+
+  it('preserves track priority when an animation is the parent of a copied mesh', () => {
+    const s = scene(`+a anim prop=size.y from=2; +a/c box; =a target=c
+      +z anim target=c prop=size.y from=4; +h ^a; =h_c bottom=0`);
+    expect(exec(s, 'bounds h_c')).toBe('h_c min=-.5,0,-.5 max=.5,4,.5');
+    expect(exec(s, '+u box; +v ^u on=v')).toBe("err L2 'v' cannot rest on itself");
+  });
+
   it('rests a mesh on a height, using the size given in the same line', () => {
     const s = scene('+a box size=1,3,1 bottom=0; +b cylinder r=.2 h=1.2 pos=4,9,0 bottom=.5; +c sphere r=.5 bottom=0; +d cone h=2 bottom=1');
     expect(exec(s, 'get')).toBe(
@@ -216,5 +236,30 @@ describe('second round of agent feedback', () => {
     expect(all[0]).toContain('+id type');
     expect(all).toContain('cone r=.5 h=1 | axis Y, tip up, centred on pos');
     expect(all.filter((l) => /^(box|sphere|cylinder|plane|cone|wedge|prism|group|light|camera|anim|scene) /.test(l)).length).toBe(12);
+  });
+});
+
+describe('camera fit across scales', () => {
+  it('keeps millimetre objects in view, also under a scaled camera rig', () => {
+    for (const commands of [
+      '+b box size=.001; +cam camera pos=0,0,1 near=.0001 fit=b',
+      '+g group scale=1000; +b box; +g/cam camera pos=0,0,1 fit=b',
+      '+b box size=.1,.1,2; +cam camera pos=0,0,5 near=.2 fit=b',
+    ]) {
+      const s = scene(commands);
+      expect(exec(s, 'pick .5,.5')).toMatch(/^b d=/);
+      expect(exec(scene(exec(s, 'get')), 'pick .5,.5')).toBe(exec(s, 'pick .5,.5'));
+    }
+  });
+
+  it('reports an animation that would override a necessary far-plane extension', () => {
+    const s = scene('+b box size=20; +c camera; +a anim target=c prop=far from=5 to=10');
+    expect(exec(s, '=c fit=b')).toBe("err L1 far of 'c' is driven by anim 'a'; remove it or set from/to");
+    expect(s.rev).toBe(1);
+  });
+
+  it('checks the local axis actually moved by a world-space lift', () => {
+    const s = scene('+base box; +g group rot.z=90; +g/b box; +a anim target=b prop=pos.x');
+    expect(exec(s, '=b pos.z=0 on=base')).toBe("err L1 pos.x of 'b' is driven by anim 'a'; remove it or set from/to");
   });
 });

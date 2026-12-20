@@ -1,9 +1,8 @@
-import { MESH_TYPES, TYPES, checkRange, checkStep, coerce, formatNum, isDefault, resolve, suggest } from './schema';
-import { bounds, isVisible, shapeScale, unitHalf, worldMatrix } from './query';
+import { MAX_LIGHTS, MESH_TYPES, TYPES, checkRange, checkStep, coerce, formatNum, isDefault, resolve, suggest } from './schema';
+import { bounds, childIndex, descendants, indexChild, isVisible, shapeScale, unitHalf, worldMatrix } from './query';
 import { cameraAxes, invert, transformDir, transformPoint } from './math';
 import type { Vec3 } from './math';
 import { animate } from './anim';
-import { MAX_LIGHTS } from './render/shader';
 import type { ApplyResult, Bounds, NodeType, Nodes, Op, OpError, PropSpec, Raw, SceneNode, Value } from './types';
 
 const ID_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
@@ -57,6 +56,8 @@ function checkRef(draft: Draft, nodeId: string, key: string, spec: PropSpec, tar
   }
   if (key === 'parent') {
     if (node.type === 'scene') throw new Error(`parent cannot be '${target}'`);
+    // A brand new id has no descendants that could close a cycle.
+    if (!draft.has(nodeId)) return;
     const seen = new Set<string>();
     let cur: SceneNode | undefined = node;
     while (cur && !seen.has(cur.id)) {
@@ -73,7 +74,7 @@ function checkRef(draft: Draft, nodeId: string, key: string, spec: PropSpec, tar
  * props that validated are kept so later ops in the batch see as much as possible.
  */
 function applyProps(
-  draft: Draft,
+  batch: Batch,
   id: string,
   type: NodeType,
   base: Readonly<Props>,
@@ -113,7 +114,7 @@ function applyProps(
         // `none` clears a ref or a path.
         if (value !== 'none') {
           next = coerce(spec, value, name);
-          if (spec.kind === 'ref') checkRef(draft, id, name, spec, next as string);
+          if (spec.kind === 'ref') checkRef(batch.nodes, id, name, spec, next as string);
         }
       } else {
         next = coerce(spec, value, name);
@@ -126,7 +127,7 @@ function applyProps(
   }
   // Helpers run last, so they see the size and scale given in the same line.
   try {
-    applyHelpers(draft, id, type, props, helpers, aspect, hadPos);
+    if (Object.keys(helpers).length) applyHelpers(batch, id, type, props, helpers, aspect, hadPos);
   } catch (e) {
     errors.push(e instanceof Error ? e.message : String(e));
   }
@@ -162,7 +163,7 @@ function parentOf(node: SceneNode): string | undefined {
 }
 
 function applyHelpers(
-  draft: Draft,
+  batch: Batch,
   id: string,
   type: NodeType,
   props: Props,
@@ -170,6 +171,7 @@ function applyHelpers(
   aspect: number,
   hadPos: boolean,
 ): void {
+  const draft = batch.nodes;
   const setPos = (change: (pos: number[]) => void): void => {
     const spec = TYPES[type]['pos'] as PropSpec;
     const pos = ((props['pos'] ?? spec.def) as readonly number[]).slice();
@@ -178,14 +180,14 @@ function applyHelpers(
     if (isDefault(spec, next)) delete props['pos'];
     else props['pos'] = next;
   };
-  // The scene at second 0 with this node as the line leaves it: what `view`, `bounds` and `pick` answer for.
-  const posed = (): Nodes => animate(new Map(draft).set(id, { id, type, props: { ...props } }), 0);
   // A helper measures the node as an anim poses it, so a stored value for a number the anim drives would mean nothing.
   const free = (name: string, axes: string): void => {
-    for (const a of draft.values()) {
+    // New nodes cannot be referenced yet. Copies are already in the draft.
+    if (!draft.has(id)) return;
+    for (const a of batch.index.tracks.get(id) ?? []) {
       const path = a.props['prop'];
-      if (a.type !== 'anim' || a.props['target'] !== id || typeof path !== 'string') continue;
-      if (path.startsWith(`${name}.`) && axes.includes(path.slice(name.length + 1))) {
+      if (typeof path !== 'string') continue;
+      if (path === name || (path.startsWith(`${name}.`) && axes.includes(path.slice(name.length + 1)))) {
         throw new Error(`${path} of '${id}' is driven by anim '${a.id}'; remove it or set from/to`);
       }
     }
@@ -204,7 +206,7 @@ function applyHelpers(
   if ('bottom' in helpers) {
     const floor = coerce(NUM, helpers['bottom'] as Raw, 'bottom') as number;
     free('pos', 'y');
-    const half = halfHeight(type, (posed().get(id) as SceneNode).props);
+    const half = halfHeight(type, draft.has(id) ? batch.index.atStart({ id, type, props }).props : props);
     setPos((pos) => {
       pos[1] = floor + half;
     });
@@ -219,7 +221,15 @@ function applyHelpers(
     for (let cur = draft.get(parentOf(other) ?? ''); cur; cur = draft.get(parentOf(cur) ?? '')) {
       if (cur.id === id) throw new Error(`'${id}' cannot rest on its own descendant '${otherId}'`);
     }
-    const nodes = posed();
+    // Only the two meshes and their ancestors can affect this placement.
+    const nodes = new Map<string, SceneNode>();
+    for (const start of [{ id, type, props }, other]) {
+      let cur: SceneNode | undefined = start;
+      while (cur && !nodes.has(cur.id)) {
+        nodes.set(cur.id, batch.index.atStart(cur));
+        cur = draft.get(parentOf(cur) ?? '');
+      }
+    }
     // Each mesh alone: what is below the other one is not its top, and may be this very node.
     const top = bounds(nodes, [otherId], false);
     const own = bounds(nodes, [id], false);
@@ -238,6 +248,9 @@ function applyHelpers(
       const inverse = invert(worldMatrix(nodes, parent));
       if (!inverse) throw new Error(`cannot place inside '${parent}': its scale is zero`);
       move = transformDir(inverse, move);
+      // A world-space lift can write local X or Z under a rotated parent.
+      if (!centre && Math.abs(move[0]) >= 0.00005) free('pos', 'x');
+      if (!centre && Math.abs(move[2]) >= 0.00005) free('pos', 'z');
     }
     setPos((pos) => {
       for (let k = 0; k < 3; k++) pos[k] = (pos[k] as number) + (move[k] as number);
@@ -247,7 +260,7 @@ function applyHelpers(
   if ('fit' in helpers) {
     const what = String(helpers['fit']);
     if (what !== 'all' && !draft.has(what)) throw new Error(noNode(draft, what));
-    const nodes = posed();
+    const nodes = animate(new Map(draft).set(id, { id, type, props: { ...props } }), 0);
     let box: Bounds | null;
     if (what === 'all') {
       // Planes are left out: a wide ground would push the camera so far back that nothing else is visible.
@@ -292,23 +305,102 @@ function applyHelpers(
       dist = Math.max(dist, pz + Math.abs(px) / tanH, pz + Math.abs(py) / tanV);
       depth = Math.max(depth, -pz);
     }
-    dist = Math.max(dist * 1.08, (cam['near'] as number) * 2);
-    // Content further away than the far plane would be cut off, so far reaches behind the farthest corner.
-    if (dist + depth > (cam['far'] as number)) props['far'] = round2((dist + depth) * 2);
+    // Even the closest face must clear the near plane, including for a long, thin box.
+    const near = cam['near'] as number;
+    dist = Math.max(dist * 1.08, depth + near * 1.08, near * 2);
     let at: Vec3 = centre;
     let from: Vec3 = [centre[0] + z[0] * dist, centre[1] + z[1] * dist, centre[2] + z[2] * dist];
     if (toLocal) {
       at = transformPoint(toLocal, at);
       from = transformPoint(toLocal, from);
     }
-    const set = (key: string, v: number[]): void => {
+    const set = (key: string, value: Raw): void => {
       const spec = TYPES[type][key] as PropSpec;
-      const next = coerce(spec, v.map(round2), key);
+      const next = coerce(spec, value, key);
       if (isDefault(spec, next)) delete props[key];
       else props[key] = next;
     };
-    set('target', [...at]);
-    set('pos', [...from]);
+    // Keep short replies when centimetre precision is enough. Compare the
+    // rounding error in world space so a scaled camera rig is handled too.
+    const slack = (dist - depth) * Math.min(1, tanV, tanH) * 0.02;
+    const compact = (v: Vec3): Vec3 => {
+      const rounded: Vec3 = [round2(v[0]), round2(v[1]), round2(v[2])];
+      const delta: Vec3 = [v[0] - rounded[0], v[1] - rounded[1], v[2] - rounded[2]];
+      return Math.hypot(...(toWorld ? transformDir(toWorld, delta) : delta)) <= slack ? rounded : v;
+    };
+    set('target', compact(at));
+    set('pos', compact(from));
+    if (dist + depth > (cam['far'] as number)) {
+      free('far', '');
+      const far = (dist + depth) * 2;
+      set('far', far < 1 ? far : round2(far));
+    }
+  }
+}
+
+/** A batch only pays for the index when it copies, places or counts lights.
+ * Ordinary property changes leave the cached relationships intact. */
+class Batch {
+  readonly nodes: Draft;
+  private cached?: DraftIndex;
+
+  constructor(nodes: Nodes) {
+    this.nodes = new Map(nodes);
+  }
+
+  get index(): DraftIndex {
+    return this.cached ??= new DraftIndex(this.nodes);
+  }
+
+  add(node: SceneNode): void {
+    this.nodes.set(node.id, node);
+    // A copied anim with children reserved its id before their tracks.
+    // Rebuild in map order so the last track still wins on a shared property.
+    if (node.type === 'anim' && this.cached?.children.has(node.id)) this.cached = undefined;
+    this.cached?.add(node);
+  }
+
+  update(old: SceneNode, node: SceneNode): void {
+    if (node.type === 'anim' || parentOf(old) !== parentOf(node)) this.cached = undefined;
+    this.nodes.set(node.id, node);
+  }
+
+  /** Reuse the child lists for a run of deletes. The other lookups become stale. */
+  takeChildren(): Map<string, string[]> {
+    const children = this.cached?.children ?? childIndex(this.nodes);
+    this.cached = undefined;
+    return children;
+  }
+}
+
+class DraftIndex {
+  readonly children = new Map<string, string[]>();
+  readonly animations: SceneNode[] = [];
+  readonly tracks = new Map<string, SceneNode[]>();
+  lights = 0;
+
+  constructor(nodes: Nodes) {
+    for (const n of nodes.values()) this.add(n);
+  }
+
+  add(n: SceneNode): void {
+    indexChild(this.children, n);
+    if (n.type === 'light') this.lights++;
+    if (n.type === 'anim' && typeof n.props['target'] === 'string') {
+      this.animations.push(n);
+      const list = this.tracks.get(n.props['target']);
+      if (list) list.push(n);
+      else this.tracks.set(n.props['target'], [n]);
+    }
+  }
+
+  /** At second zero, a node depends only on its own tracks, in insertion order. */
+  atStart(node: SceneNode): SceneNode {
+    const tracks = this.tracks.get(node.id);
+    if (!tracks) return node;
+    const local = new Map([[node.id, node]]);
+    for (const track of tracks) local.set(track.id, track);
+    return animate(local, 0).get(node.id)!;
   }
 }
 
@@ -316,7 +408,8 @@ function applyHelpers(
  * Copies everything below `srcId` under `dstId`, and the animations that drive the copied nodes.
  * `ownTarget` says the line gave the copy a `target` itself, which is then left alone.
  */
-function copySubtree(draft: Draft, srcId: string, dstId: string, ownTarget: boolean): string | undefined {
+function copySubtree(batch: Batch, srcId: string, dstId: string, ownTarget: boolean): string | undefined {
+  const { nodes: draft, index } = batch;
   const renamed = new Map<string, string>([[srcId, dstId]]);
   // The source of every id this copy made, to name both sides when two sources get the same id.
   const made = new Map<string, string>();
@@ -325,37 +418,37 @@ function copySubtree(draft: Draft, srcId: string, dstId: string, ownTarget: bool
     if (twin !== undefined) return `cannot copy '${srcId}': '${twin}' and '${from.id}' would both become '${newId}'; rename one`;
     return `cannot copy '${srcId}': its ${role} '${from.id}' would become '${newId}', which exists; rename one`;
   };
-  const before = [...draft.values()].filter((n) => n.id !== dstId);
   // `src_x` becomes `dst_x`, so a copy of a copy does not pile up prefixes.
   const rename = (name: string): string => `${dstId}_${name.startsWith(`${srcId}_`) ? name.slice(srcId.length + 1) : name}`;
-  const walk = (from: string, to: string): string | undefined => {
-    for (const child of before) {
-      if (child.props['parent'] !== from) continue;
-      const newId = rename(child.id);
-      if (draft.has(newId)) return clash(child, newId, 'child');
-      draft.set(newId, makeNode(newId, child.type, { ...child.props, parent: to }));
-      made.set(newId, child.id);
-      renamed.set(child.id, newId);
-      const problem = walk(child.id, newId);
-      if (problem !== undefined) return problem;
-    }
-    return undefined;
-  };
-  const problem = walk(srcId, dstId);
-  if (problem !== undefined) return problem;
+  for (const id of descendants(index.children, [srcId])) {
+    if (id === srcId) continue;
+    const child = draft.get(id)!;
+    const newId = rename(id);
+    if (draft.has(newId)) return clash(child, newId, 'child');
+    const parent = renamed.get(parentOf(child)!)!;
+    const clone = makeNode(newId, child.type, { ...child.props, parent });
+    batch.add(clone);
+    made.set(newId, id);
+    renamed.set(id, newId);
+  }
   // A copied anim that drives a node below itself drives the copy of that node.
   const copy = draft.get(dstId);
   const driven = copy?.props['target'];
   const inner = copy?.type === 'anim' && !ownTarget && typeof driven === 'string' ? renamed.get(driven) : undefined;
   if (copy && inner !== undefined) draft.set(dstId, makeNode(dstId, 'anim', { ...copy.props, target: inner }));
-  for (const a of before) {
+  // Only original tracks can drive the source. Keep their insertion order.
+  const animations = renamed.size === 1 ? index.tracks.get(srcId) ?? [] : index.animations;
+  const count = animations.length;
+  for (let i = 0; i < count; i++) {
+    const a = animations[i]!;
     const target = a.props['target'];
     if (a.type !== 'anim' || typeof target !== 'string' || renamed.has(a.id)) continue;
     const to = renamed.get(target);
     if (to === undefined) continue;
     const newId = rename(a.id);
     if (draft.has(newId)) return clash(a, newId, 'anim');
-    draft.set(newId, makeNode(newId, 'anim', { ...a.props, target: to }));
+    const clone = makeNode(newId, 'anim', { ...a.props, target: to });
+    batch.add(clone);
     made.set(newId, a.id);
   }
   return undefined;
@@ -405,8 +498,25 @@ function checkAnim(draft: Draft, id: string): string | undefined {
   return undefined;
 }
 
-/** `removed` collects the ids the batch's `del` ops took out, so naming one of them again is not an error. */
-function applyOp(draft: Draft, op: Op, aspect: number, removed: Set<string>): string | undefined {
+/** Clear references once for a run of deletes. A viewer replacing its whole
+ * scene can remove thousands of roots before it starts adding the new ones. */
+function clearReferences(draft: Draft, gone: ReadonlySet<string>): void {
+  for (const n of draft.values()) {
+    const specs = TYPES[n.type];
+    let props: Props | undefined;
+    for (const key of Object.keys(n.props)) {
+      const v = n.props[key];
+      if (typeof v === 'string' && specs[key]?.kind === 'ref' && gone.has(v)) {
+        props ??= { ...n.props };
+        delete props[key];
+      }
+    }
+    if (props) draft.set(n.id, makeNode(n.id, n.type, props));
+  }
+}
+
+function applyOp(batch: Batch, op: Exclude<Op, { op: 'del' }>, aspect: number): string | undefined {
+  const draft = batch.nodes;
   switch (op.op) {
     case 'add': {
       const { id } = op;
@@ -430,64 +540,72 @@ function applyOp(draft: Draft, op: Op, aspect: number, removed: Set<string>): st
       // A copy brings its children and anims along first, so the line's helpers see an anim that drives the copy.
       let copyProblem: string | undefined;
       if (op.like !== undefined) {
+        const index = batch.index;
+        // Reserve the root before descendants, but index it only once its overrides are known.
         draft.set(id, makeNode(id, type as NodeType, { ...base }));
-        removed.delete(id);
-        copyProblem = copySubtree(draft, op.like, id, op.props !== undefined && has(op.props, 'target'));
+        if (index.children.has(op.like) || index.tracks.has(op.like)) {
+          copyProblem = copySubtree(batch, op.like, id, op.props !== undefined && has(op.props, 'target'));
+        }
       }
       // The copy step may have pointed a copied anim at its copied target, so start from the node as it is now.
-      const res = applyProps(draft, id, type as NodeType, draft.get(id)?.props ?? base, op.props ?? {}, aspect);
-      draft.set(id, makeNode(id, type as NodeType, res.props));
-      removed.delete(id);
-      let lights = 0;
-      for (const n of draft.values()) if (n.type === 'light') lights++;
-      const tooMany = type === 'light' || op.like !== undefined ? lights > MAX_LIGHTS : false;
-      return res.error ?? copyProblem ?? (tooMany ? `at most ${MAX_LIGHTS} lights` : checkAnim(draft, id));
+      const res = applyProps(batch, id, type as NodeType, draft.get(id)?.props ?? base, op.props ?? {}, aspect);
+      const added = makeNode(id, type as NodeType, res.props);
+      batch.add(added);
+      if (res.error !== undefined || copyProblem !== undefined) return res.error ?? copyProblem;
+      if ((type === 'light' || op.like !== undefined) && batch.index.lights > MAX_LIGHTS) return `at most ${MAX_LIGHTS} lights`;
+      return checkAnim(draft, id);
     }
     case 'set': {
       const node = draft.get(op.id);
       if (!node) return noNode(draft, op.id);
       if (!op.props || Object.keys(op.props).length === 0) return 'nothing to set';
-      const res = applyProps(draft, node.id, node.type, node.props, op.props, aspect);
+      const res = applyProps(batch, node.id, node.type, node.props, op.props, aspect);
       if (res.error !== undefined) return res.error;
-      draft.set(node.id, makeNode(node.id, node.type, res.props));
+      batch.update(node, makeNode(node.id, node.type, res.props));
       return checkAnim(draft, node.id);
-    }
-    case 'del': {
-      const node = draft.get(op.id);
-      if (!node) return removed.has(op.id) ? undefined : noNode(draft, op.id);
-      if (node.type === 'scene') return `cannot remove '${node.id}'`;
-      const gone = new Set<string>([node.id]);
-      for (let grew = true; grew; ) {
-        grew = false;
-        for (const n of draft.values()) {
-          const p = n.props['parent'];
-          if (!gone.has(n.id) && typeof p === 'string' && gone.has(p)) {
-            gone.add(n.id);
-            grew = true;
-          }
-        }
-      }
-      for (const id of gone) {
-        draft.delete(id);
-        removed.add(id);
-      }
-      for (const n of draft.values()) {
-        const specs = TYPES[n.type];
-        let props: Props | undefined;
-        for (const key of Object.keys(n.props)) {
-          const v = n.props[key];
-          if (typeof v === 'string' && specs[key]?.kind === 'ref' && gone.has(v)) {
-            props ??= { ...n.props };
-            delete props[key];
-          }
-        }
-        if (props) draft.set(n.id, makeNode(n.id, n.type, props));
-      }
-      return undefined;
     }
     default:
       return `unknown op '${String((op as { op?: unknown }).op)}'`;
   }
+}
+
+/** Validate a batch against a shallow draft. Also used for diagnostics after syntax errors. */
+export function draftEdits(nodes: Nodes, ops: readonly Op[], aspect: number):
+  { ok: true; nodes: Nodes } | { ok: false; errors: OpError[] } {
+  const batch = new Batch(nodes);
+  const draft = batch.nodes;
+  const errors: OpError[] = [];
+  const removed = new Set<string>();
+  for (let index = 0; index < ops.length;) {
+    const op = ops[index]!;
+    if (op.op !== 'del') {
+      const msg = applyOp(batch, op, aspect);
+      if (msg !== undefined) errors.push({ index, msg });
+      index++;
+      continue;
+    }
+
+    // Delete in input order so errors and suggestions see the right ids.
+    const kids = batch.takeChildren();
+    const gone = new Set<string>();
+    while (ops[index]?.op === 'del') {
+      const { id } = ops[index]!;
+      if (id === 'scene') errors.push({ index, msg: "cannot remove 'scene'" });
+      else if (!draft.has(id)) {
+        if (!removed.has(id)) errors.push({ index, msg: noNode(draft, id) });
+      } else {
+        for (const child of descendants(kids, [id])) {
+          kids.delete(child);
+          draft.delete(child);
+          removed.add(child);
+          gone.add(child);
+        }
+      }
+      index++;
+    }
+    if (gone.size > 0) clearReferences(draft, gone);
+  }
+  return errors.length > 0 ? { ok: false, errors } : { ok: true, nodes: draft };
 }
 
 export class Scene {
@@ -516,17 +634,11 @@ export class Scene {
   /** `aspect` is the width / height of the frame a camera `fit` should fill. Default 16:9. */
   apply(ops: readonly Op[], aspect = 16 / 9): ApplyResult {
     if (ops.length === 0) return { ok: true, rev: this.rev };
-    const draft: Draft = new Map(this.nodes);
-    const errors: OpError[] = [];
-    const removed = new Set<string>();
-    ops.forEach((op, index) => {
-      const msg = applyOp(draft, op, aspect, removed);
-      if (msg !== undefined) errors.push({ index, msg });
-    });
-    if (errors.length > 0) return { ok: false, errors };
+    const result = draftEdits(this.nodes, ops, aspect);
+    if (!result.ok) return result;
     const rev = ++this.counter;
     this.history.length = this.cursor + 1;
-    this.history.push({ rev, nodes: draft });
+    this.history.push({ rev, nodes: result.nodes });
     if (this.history.length > MAX_REVISIONS) this.history.splice(0, this.history.length - MAX_REVISIONS);
     this.cursor = this.history.length - 1;
     this.notify();

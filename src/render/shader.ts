@@ -1,5 +1,5 @@
 // WGSL for the forward pass. The byte layouts below are mirrored by the
-// offset constants in renderer.ts; change both together.
+// globals in renderer.ts and the instance stream in instances.ts.
 //
 // Globals (group 0, binding 0), 416 bytes, every field is 16-byte aligned:
 //     0  viewProj  mat4x4f
@@ -13,13 +13,14 @@
 //   352  shadowViewProj  mat4x4f  world to shadow map clip space
 // Binding 1 is the shadow map, binding 2 its comparison sampler.
 //
-// Object (group 1, binding 0, dynamic offset, 256-byte stride), 160 bytes:
+// Instance (vertex buffer 1, stepMode 'instance'), 160 bytes:
 //     0  model     mat4x4f
 //    64  normalMat mat4x4f  inverse transpose of model
 //   128  color     vec4f    rgb = linear base colour
 //   144  material  vec4f    x = metal, y = rough
 
-export const MAX_LIGHTS = 8;
+import { MAX_LIGHTS } from '../schema';
+export { MAX_LIGHTS };
 
 export const SHADER = /* wgsl */ `
 struct Light {
@@ -35,31 +36,30 @@ struct Globals {
   shadowViewProj: mat4x4f,
 }
 
-struct Object {
-  model: mat4x4f,
-  normalMat: mat4x4f,
-  color: vec4f,
-  material: vec4f,
-}
-
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var shadowMap: texture_depth_2d;
 @group(0) @binding(2) var shadowSampler: sampler_comparison;
-@group(1) @binding(0) var<uniform> object: Object;
 
 struct VsOut {
   @builtin(position) clip: vec4f,
   @location(0) worldPos: vec3f,
   @location(1) normal: vec3f,
+  @location(2) @interpolate(flat) color: vec3f,
+  @location(3) @interpolate(flat) material: vec2f,
 }
 
 @vertex
-fn vs(@location(0) position: vec3f, @location(1) normal: vec3f) -> VsOut {
+fn vs(@location(0) position: vec3f, @location(1) normal: vec3f,
+      @location(2) m0: vec4f, @location(3) m1: vec4f, @location(4) m2: vec4f, @location(5) m3: vec4f,
+      @location(6) n0: vec4f, @location(7) n1: vec4f, @location(8) n2: vec4f, @location(9) n3: vec4f,
+      @location(10) color: vec4f, @location(11) material: vec4f) -> VsOut {
   var out: VsOut;
-  let world = object.model * vec4f(position, 1.0);
+  let world = mat4x4f(m0, m1, m2, m3) * vec4f(position, 1.0);
   out.clip = globals.viewProj * world;
   out.worldPos = world.xyz;
-  out.normal = (object.normalMat * vec4f(normal, 0.0)).xyz;
+  out.normal = (mat4x4f(n0, n1, n2, n3) * vec4f(normal, 0.0)).xyz;
+  out.color = color.rgb;
+  out.material = material.xy;
   return out;
 }
 
@@ -91,9 +91,9 @@ fn shadow(worldPos: vec3f, n: vec3f) -> f32 {
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4f {
-  let base = object.color.rgb;
-  let metal = clamp(object.material.x, 0.0, 1.0);
-  let rough = clamp(object.material.y, 0.0, 1.0);
+  let base = in.color;
+  let metal = clamp(in.material.x, 0.0, 1.0);
+  let rough = clamp(in.material.y, 0.0, 1.0);
 
   let n = normalize(in.normal);
   let v = normalize(globals.camPos.xyz - in.worldPos);
@@ -134,20 +134,13 @@ fn fs(in: VsOut) -> @location(0) vec4f {
 }
 `;
 
-// Depth-only pass from the shadow-casting sun. Shares the per-object uniform with the main pass.
+// Depth-only pass from the shadow-casting sun.
 export const SHADOW_SHADER = /* wgsl */ `
-struct Object {
-  model: mat4x4f,
-  normalMat: mat4x4f,
-  color: vec4f,
-  material: vec4f,
-}
-
 @group(0) @binding(0) var<uniform> lightViewProj: mat4x4f;
-@group(1) @binding(0) var<uniform> object: Object;
 
 @vertex
-fn vs(@location(0) position: vec3f) -> @builtin(position) vec4f {
-  return lightViewProj * object.model * vec4f(position, 1.0);
+fn vs(@location(0) position: vec3f, @location(2) m0: vec4f, @location(3) m1: vec4f,
+      @location(4) m2: vec4f, @location(5) m3: vec4f) -> @builtin(position) vec4f {
+  return lightViewProj * mat4x4f(m0, m1, m2, m3) * vec4f(position, 1.0);
 }
 `;

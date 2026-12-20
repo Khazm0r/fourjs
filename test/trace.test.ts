@@ -16,6 +16,13 @@ const pixel = (img: { width: number; data: Uint8Array }, x: number, y: number): 
   Array.from(img.data.subarray((y * img.width + x) * 3, (y * img.width + x) * 3 + 3));
 
 describe('renderImage', () => {
+  it('rejects invalid frame sizes and sample counts before rendering', () => {
+    const { nodes } = new Scene();
+    expect(() => renderImage(nodes, 1.5, 2)).toThrow('positive integers');
+    expect(() => renderImage(nodes, 0, 2)).toThrow('positive integers');
+    expect(() => renderImage(nodes, 2, 1, Infinity)).toThrow('finite');
+  });
+
   it('fills an empty scene with the background colour', () => {
     const img = renderImage(scene('=scene bg=#804020').nodes, 8, 4);
     expect(img.data.length).toBe(8 * 4 * 3);

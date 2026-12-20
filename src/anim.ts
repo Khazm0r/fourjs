@@ -39,7 +39,15 @@ function progress(loop: Value | undefined, local: number, dur: number): number |
 
 /** The scene at time `t` (seconds). Returns `nodes` itself when nothing is animated. */
 export function animate(nodes: Nodes, t: number): Nodes {
+  return animationFrame(nodes, t).nodes;
+}
+
+/** Cameras and lights contribute identity transforms to their children.
+ * When only those nodes move the renderer can reuse the stored mesh data. */
+export function animationFrame(nodes: Nodes, t: number): { nodes: Nodes; meshes: Nodes; moving: boolean } {
   let out: Map<string, SceneNode> | undefined;
+  let moving = false;
+  let meshChanged = false;
   for (const a of nodes.values()) {
     if (a.type !== 'anim') continue;
     const p = resolve(a);
@@ -48,8 +56,13 @@ export function animate(nodes: Nodes, t: number): Nodes {
     if (typeof targetId !== 'string' || typeof path !== 'string') continue;
     const target: SceneNode | undefined = (out ?? nodes).get(targetId);
     if (!target) continue;
-    const x = progress(p['loop'], t - (p['delay'] as number), p['dur'] as number);
-    if (x === null) continue;
+    const local = t - (p['delay'] as number);
+    const dur = p['dur'] as number;
+    const x = progress(p['loop'], local, dur);
+    if (x === null) {
+      moving = true; // A delayed track still needs its first sample.
+      continue;
+    }
     const from = p['from'] as number;
     const value = from + ((p['to'] as number) - from) * ease(p['ease'], x);
 
@@ -70,8 +83,11 @@ export function animate(nodes: Nodes, t: number): Nodes {
       v[i] = value;
       next = v;
     }
+    if (from !== p['to'] && (p['loop'] !== 'once' || local < dur)) moving = true;
+    if (target.type !== 'camera' && target.type !== 'light') meshChanged = true;
     out ??= new Map(nodes);
     out.set(target.id, { id: target.id, type: target.type, props: { ...target.props, [name]: next } });
   }
-  return out ?? nodes;
+  const sampled = out ?? nodes;
+  return { nodes: sampled, meshes: meshChanged ? sampled : nodes, moving };
 }

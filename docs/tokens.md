@@ -15,8 +15,8 @@ writes, "out" is the reply it reads back.
 | edit | 30 | 3 | 104 | 1 | 69% |
 | measure | 2 | 25 | 58 | 31 | 70% |
 | read back | 1 | 128 | 164 | 357 | 75% |
-| animate | 44 | 3 | 119 | 1 | 61% |
-| **Total** | 429 | 168 | 1300 | 393 | **65%** |
+| animate | 44 | 3 | 120 | 1 | 61% |
+| **Total** | 429 | 168 | 1301 | 393 | **65%** |
 
 Jobs:
 - **table**: A table: a top and four legs.
@@ -32,8 +32,8 @@ Jobs:
 An agent that has never seen four.js must first read the language reference
 (`help` plus `help <type>` for all 12 types): **764 tokens**. three.js has no such
 cost because models already know it. Over the jobs above four.js saves
-1096 tokens, so the reference is paid back within this session.
-Including it, the total is 1361 vs 1693 tokens (20% saved).
+1097 tokens, so the reference is paid back within this session.
+Including it, the total is 1361 vs 1694 tokens (20% saved).
 
 ## What this does and does not show
 

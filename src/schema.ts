@@ -29,6 +29,9 @@ function freeze(specs: Record<string, PropSpec>): Specs {
   return Object.freeze(specs);
 }
 
+/** Shared by scene validation, both lighting paths and the WGSL uniform layout. */
+export const MAX_LIGHTS = 8;
+
 const positive = { min: 0, minExclusive: true } as const;
 
 /** Props per node type. Key order is the schema order used for printing. */
@@ -98,8 +101,8 @@ export const TYPES: Record<NodeType, Specs> = Object.freeze({
     to: { kind: 'num', def: 1, doc: 'end value' },
     dur: { kind: 'num', def: 1, ...positive, doc: 'seconds for one pass' },
     delay: { kind: 'num', def: 0, min: 0, doc: 'seconds before it starts' },
-    loop: { kind: 'enum', def: 'repeat', values: ['repeat', 'once', 'pingpong'], doc: 'what happens after one pass' },
-    ease: { kind: 'enum', def: 'linear', values: ['linear', 'in', 'out', 'inout'], doc: 'easing' },
+    loop: { kind: 'enum', def: 'repeat', values: Object.freeze(['repeat', 'once', 'pingpong']), doc: 'what happens after one pass' },
+    ease: { kind: 'enum', def: 'linear', values: Object.freeze(['linear', 'in', 'out', 'inout']), doc: 'easing' },
   }),
   scene: freeze({
     bg: { kind: 'color', def: '#1a1d23', doc: 'background color' },
@@ -359,26 +362,34 @@ export function suggest(word: string, candidates: Iterable<string>): string | un
   return best;
 }
 
+// The schema is frozen. Prepare the defaults once instead of walking every
+// prop spec on every matrix, light and material lookup.
+const DEFAULTS = Object.fromEntries(Object.entries(TYPES).map(([type, specs]) => {
+  const props: Record<string, Value> = {};
+  for (const [key, spec] of Object.entries(specs)) if (spec.def !== undefined) props[key] = spec.def;
+  return [type, props];
+}));
+
 /** Defaults of the node's type merged with its props. Refs without a value are absent. */
 export function resolve(node: SceneNode): Record<string, Value> {
-  const out: Record<string, Value> = {};
-  for (const [key, spec] of Object.entries(TYPES[node.type])) {
-    if (spec.def !== undefined) out[key] = spec.def;
-  }
-  for (const [key, value] of Object.entries(node.props)) out[key] = value;
-  return out;
+  return { ...DEFAULTS[node.type], ...node.props };
 }
 
 function srgbToLinear(c: number): number {
   return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
 }
 
-/** sRGB `#rgb` / `#rrggbb` (or a color name) to linear 0..1. Unparseable input is black. */
-export function colorToLinear(hex: string): [number, number, number] {
+/** Hex or named colour to sRGB channels in 0..1. Unparseable input is black. */
+export function colorToSrgb(hex: string): [number, number, number] {
   let s = hex.trim().toLowerCase();
   s = (Object.hasOwn(COLOR_NAMES, s) ? COLOR_NAMES[s] : s) ?? s;
   if (!HEX_RE.test(s)) return [0, 0, 0];
   const full = s.length === 4 ? `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}` : s;
-  const ch = (i: number): number => srgbToLinear(parseInt(full.slice(i, i + 2), 16) / 255);
+  const ch = (i: number): number => parseInt(full.slice(i, i + 2), 16) / 255;
   return [ch(1), ch(3), ch(5)];
+}
+
+export function colorToLinear(hex: string): [number, number, number] {
+  const [r, g, b] = colorToSrgb(hex);
+  return [srgbToLinear(r), srgbToLinear(g), srgbToLinear(b)];
 }

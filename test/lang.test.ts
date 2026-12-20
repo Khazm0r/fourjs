@@ -11,9 +11,30 @@ function make(...batches: string[]): Scene {
   return s;
 }
 
-const sorted = (text: string): string[] => text.split('\n').sort();
-
 describe('edits', () => {
+  it('updates copy relationships across adds, reparenting, deletes and id reuse', () => {
+    const s = make('+g group; +h ^g; +g/b box; +a anim target=b prop=rot.y; +j ^g; +k ^j');
+    expect(exec(s, 'get k_b k_a')).toBe('+k/k_b box\n+k_a anim target=k_b prop=rot.y');
+    expect(exec(s, '=b parent=h; +m ^g; +n ^h; -h,n; +h group; +p ^h')).toBe('ok r2');
+    expect(exec(s, 'ls')).toBe('g:group a:anim j:group j_b:box@j j_a:anim k:group k_b:box@k k_a:anim m:group n_a:anim h:group p:group');
+  });
+
+  it('counts copied lights and discards all the edits if a copy would exceed the limit', () => {
+    const s = make('+g group; +g/a light; +g/b light; +g2 ^g; +g3 ^g2');
+    const before = s.nodes;
+    expect(exec(s, '+g4 ^g; +g5 ^g4; get g5')).toBe('err L2 at most 8 lights');
+    expect(s.nodes).toBe(before);
+    expect(exec(s, '-g2; +g4 ^g; +g5 ^g4')).toBe('ok r2');
+  });
+
+  it('copies, queries and removes a hierarchy deeper than the JavaScript call stack', () => {
+    const levels = Array.from({ length: 10_000 }, (_, i) => `+n${i}/n${i + 1} group`);
+    const s = make(['+n0 group', ...levels, '+n10000/leaf box'].join(';'));
+    expect(exec(s, '+h ^n0; get h_leaf h')).toBe('+h group\n+h_n10000/h_leaf box\nok r2');
+    expect(exec(s, 'bounds h')).toBe('h min=-.5,-.5,-.5 max=.5,.5,.5');
+    expect(exec(s, '-n0,h,leaf,h_leaf; ls')).toBe('empty\nok r3');
+  });
+
   it('adds, sets and removes with exact replies', () => {
     const s = new Scene();
     expect(exec(s, '+floor plane size=20 color=#888888')).toBe('ok r1');
@@ -66,6 +87,11 @@ describe('edits', () => {
 });
 
 describe('errors', () => {
+  it('only suppresses missing ids after the syntax error that explains them', () => {
+    expect(exec(new Scene(), '-x; +x; -x')).toBe("err L1 no node 'x'\nerr L2 expected +id type");
+    expect(exec(new Scene(), 'get x; +x; get x')).toBe("err L1 no node 'x'\nerr L2 expected +id type");
+  });
+
   it('reports every problem with its statement number and changes nothing', () => {
     const s = make('+a box');
     let fired = 0;
@@ -228,7 +254,7 @@ describe('diff', () => {
     expect(exec(s, 'diff 0')).toBe('+a box rough=1\n+c box pos=1,0,0\n+d plane\n=scene ambient=1');
     expect(exec(s, 'diff 99')).toBe('err L1 no revision 99');
     expect(exec(s, 'diff')).toBe('err L1 expected diff <rev>');
-    expect(sorted(replayed(s, 1))).toEqual(sorted(exec(s, 'get')));
+    expect(replayed(s, 1)).toBe(exec(s, 'get'));
   });
 
   it('diff against the pre-batch revision inside an edit batch', () => {
@@ -243,10 +269,26 @@ describe('diff', () => {
     );
     const lines = exec(s, 'diff 1').split('\n');
     expect(lines.filter((l) => l.startsWith('-'))).toEqual(['-car', '-cam']);
-    expect(lines).toContain('+keep sphere');
+    expect(lines[0]).toBe('=keep parent=none');
     expect(lines).toContain('+cam light');
-    expect(sorted(replayed(s, 1))).toEqual(sorted(exec(s, 'get')));
-    expect(sorted(replayed(s, 0))).toEqual(sorted(exec(s, 'get')));
+    expect(replayed(s, 1)).toBe(exec(s, 'get'));
+    expect(replayed(s, 0)).toBe(exec(s, 'get'));
+  });
+
+  it('keeps the active camera and reattaches references after a same-type replacement', () => {
+    const s = make(
+      '+front camera pos=0,0,10; +side camera pos=10,0,0; +b box',
+      '-front; +front camera pos=0,0,10',
+    );
+    expect(exec(s, 'diff 1')).toBe('-front\n+front camera pos=0,0,10');
+    expect(replayed(s, 1)).toBe(exec(s, 'get'));
+    const t = make(
+      '+a anim; +c camera; +b box; =b parent=c; =a target=b prop=rot.y; =scene cam=c',
+      '=b parent=none; -c; +c camera; =b parent=c; =scene cam=c',
+    );
+    expect(replayed(t, 1)).toBe(exec(t, 'get'));
+    exec(t, 'undo');
+    expect(replayed(t, 2)).toBe(exec(t, 'get'));
   });
 
   it('diffNodes of identical states is empty', () => {

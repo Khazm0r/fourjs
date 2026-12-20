@@ -13,6 +13,7 @@ The project is at an early stage. See [Status](#status).
 npm install
 npm run dev      # demo page: canvas plus a command console
 npm test
+npm run bench:runtime  # CPU rendering, view and command timings
 ```
 
 The demo needs a browser with WebGPU. Without it the console still works, there
@@ -131,8 +132,8 @@ The scene is still at `r1`.
 The demo page exposes a global for an agent that controls the browser:
 
 ```js
-window.four.exec('+ball sphere pos=0,1,0 color=cyan')  // -> "ok r2"
-window.four.exec('get ball')                           // -> "+ball sphere pos=0,1,0 color=#0ff"
+window.four.exec('+orb sphere pos=0,1,0 color=cyan')   // -> "ok r2"
+window.four.exec('get orb')                            // -> "+orb sphere pos=0,1,0 color=#0ff"
 window.four.snapshot()                                 // -> PNG data URL of the current frame
 window.four.scene                                      // the Scene instance
 ```
@@ -155,7 +156,8 @@ exec(scene, '+box1 box pos=0,.5,0');
 ## Design
 
 The full design, the scene model and every module contract are in
-[docs/spec.md](docs/spec.md).
+[docs/spec.md](docs/spec.md). The [engine review](docs/engine-review.md)
+describes the command path, rendering optimizations and benchmark results.
 
 ## MCP server
 
@@ -220,4 +222,4 @@ Not yet:
 
 - headless rendering
 - a token comparison on a larger task set and with other tokenizers; the current
-  one covers six small jobs
+  one covers seven small jobs

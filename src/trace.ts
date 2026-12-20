@@ -3,31 +3,19 @@
 // no GPU and no browser, so a server can hand an agent a picture of the scene.
 // Change the lighting here and in the shader together.
 
-import type { MeshType, Nodes, SceneNode, Value } from './types';
+import type { MeshType, Nodes, SceneNode } from './types';
 import { normalize, transformDir, transformPoint } from './math';
 import type { Mat4, Vec3 } from './math';
-import { colorToLinear, resolve } from './schema';
-import { isVisible, worldMatrix } from './query';
-import { PRISM, WEDGE, activeCamera, hitUnit, rayDir, targets } from './look';
+import { colorToLinear, colorToSrgb, resolve } from './schema';
+import { lights } from './frame';
+import { PRISM, WEDGE, activeCamera, hitUnit, rayDir, rayIndex, targets } from './look';
 import type { Planes } from './look';
-import { MAX_LIGHTS } from './render/shader';
 
 export interface Image {
   width: number;
   height: number;
   /** RGB, 3 bytes per pixel, rows from the top. */
   data: Uint8Array;
-}
-
-const DEFAULT_LIGHT: SceneNode = { id: '', type: 'light', props: {} };
-
-interface Light {
-  point: boolean;
-  /** Point: world position. Sun: unit vector towards the light. */
-  v: Vec3;
-  color: Vec3;
-  /** Wants to cast shadows. Only the first such sun does, see `lights`. */
-  shadow: boolean;
 }
 
 interface Surface {
@@ -39,43 +27,6 @@ interface Surface {
   shininess: number;
   /** Distance of the mesh's own origin from the world origin. */
   reach: number;
-}
-
-const vec = (v: Value | undefined): Vec3 => v as unknown as Vec3;
-
-function light(nodes: Nodes, node: SceneNode): Light {
-  const p = resolve(node);
-  const parent = p['parent'];
-  const world = typeof parent === 'string' ? worldMatrix(nodes, parent) : undefined;
-  const c = colorToLinear(p['color'] as string);
-  const k = p['intensity'] as number;
-  const color: Vec3 = [c[0] * k, c[1] * k, c[2] * k];
-  if (p['kind'] === 'point') {
-    const pos = vec(p['pos']);
-    return { point: true, v: world ? transformPoint(world, pos) : pos, color, shadow: false };
-  }
-  let dir = vec(p['dir']);
-  if (world) dir = transformDir(world, dir);
-  let towards = normalize([-dir[0], -dir[1], -dir[2]]);
-  if (towards[0] === 0 && towards[1] === 0 && towards[2] === 0) towards = normalize([1, 2, 1]);
-  return { point: false, v: towards, color, shadow: p['shadow'] === true };
-}
-
-function lights(nodes: Nodes): Light[] {
-  const out: Light[] = [];
-  for (const n of nodes.values()) {
-    if (n.type !== 'light' || !isVisible(nodes, n.id)) continue;
-    out.push(light(nodes, n));
-    if (out.length === MAX_LIGHTS) break;
-  }
-  if (out.length === 0) out.push(light(nodes, DEFAULT_LIGHT));
-  // One shadow caster, as in the WebGPU renderer: the first sun that asks for it.
-  let taken = false;
-  for (const l of out) {
-    l.shadow = l.shadow && !taken;
-    taken ||= l.shadow;
-  }
-  return out;
 }
 
 // A hit point carries the rounding error of the coordinates it was computed from (the eye, the
@@ -90,8 +41,9 @@ const SHADOW_OFFSET = 1e-6;
  * outside, so the ray is walked backwards from beyond the solid: it enters the solid before
  * it gets back to `origin` exactly when the solid is in the way.
  */
-function blocked(surfaces: readonly Surface[], origin: Vec3, dir: Vec3): boolean {
-  for (const s of surfaces) {
+function blocked(surfaces: readonly Surface[], candidates: readonly number[], origin: Vec3, dir: Vec3): boolean {
+  for (const index of candidates) {
+    const s = surfaces[index]!;
     const o = transformPoint(s.inverse, origin);
     const d = transformDir(s.inverse, dir);
     if (s.type === 'plane') {
@@ -109,12 +61,6 @@ function blocked(surfaces: readonly Surface[], origin: Vec3, dir: Vec3): boolean
     if (hitUnit(s.type, start, [-d[0], -d[1], -d[2]], 0) < far) return true;
   }
   return false;
-}
-
-function hexToSrgb(hex: string): Vec3 {
-  const h = hex.length === 4 ? `#${hex[1]}${hex[1]}${hex[2]}${hex[2]}${hex[3]}${hex[3]}` : hex;
-  const n = parseInt(h.slice(1), 16);
-  return Number.isFinite(n) ? [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255] : [0, 0, 0];
 }
 
 function facet(planes: Planes, p: Vec3): Vec3 {
@@ -164,21 +110,27 @@ function unitNormal(type: MeshType, p: Vec3): Vec3 {
  * `samples` is the number of rays per pixel along each axis (2 means 4 rays).
  */
 export function renderImage(nodes: Nodes, width: number, height: number, samples = 2): Image {
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1) {
+    throw new RangeError('image dimensions must be positive integers');
+  }
+  if (!Number.isFinite(samples)) throw new RangeError('samples must be finite');
   const cam = activeCamera(nodes);
   const aspect = width / height;
   const sceneProps = resolve(nodes.get('scene') ?? { id: 'scene', type: 'scene', props: {} });
   const ambient = sceneProps['ambient'] as number;
-  const bg = hexToSrgb(sceneProps['bg'] as string);
+  const bg = colorToSrgb(sceneProps['bg'] as string);
   const lamps = lights(nodes);
 
-  const surfaces: Surface[] = targets(nodes).map((t) => {
+  const list = targets(nodes);
+  const tree = rayIndex(list);
+  const scratch: number[] = [];
+  const surfaces: Surface[] = list.map((t) => {
     const p = resolve(nodes.get(t.id) as SceneNode);
     const base = colorToLinear(p['color'] as string);
     const metal = Math.min(1, Math.max(0, p['metal'] as number));
     const rough = Math.min(1, Math.max(0, p['rough'] as number));
     const a = Math.max(rough * rough, 0.001);
     const mix = (c: number): number => 0.04 + (c - 0.04) * metal;
-    const world = worldMatrix(nodes, t.id);
     return {
       type: t.type,
       inverse: t.inverse,
@@ -186,7 +138,7 @@ export function renderImage(nodes: Nodes, width: number, height: number, samples
       diffuse: [base[0] * (1 - metal), base[1] * (1 - metal), base[2] * (1 - metal)],
       spec: [mix(base[0]), mix(base[1]), mix(base[2])],
       shininess: Math.min(2048, Math.max(1, 2 / (a * a) - 2)),
-      reach: Math.hypot(world[12]!, world[13]!, world[14]!),
+      reach: Math.hypot(t.model[12]!, t.model[13]!, t.model[14]!),
     };
   });
   const eyes = surfaces.map((s) => transformPoint(s.inverse, cam.eye));
@@ -207,11 +159,11 @@ export function renderImage(nodes: Nodes, width: number, height: number, samples
           let best = cam.far;
           let who = -1;
           let localDir: Vec3 = dir;
-          for (let k = 0; k < surfaces.length; k++) {
+          for (const k of tree.candidates(cam.eye, dir, cam.near, cam.far, scratch)) {
             const s = surfaces[k] as Surface;
             const d = transformDir(s.inverse, dir);
             const t = hitUnit(s.type, eyes[k] as Vec3, d, cam.near);
-            if (t < best) {
+            if (t < best || (t === best && k < who)) {
               best = t;
               who = k;
               localDir = d;
@@ -254,7 +206,7 @@ export function renderImage(nodes: Nodes, width: number, height: number, samples
             if (lamp.shadow) {
               const lift = SHADOW_OFFSET * Math.max(eyeReach, s.reach, Math.hypot(pos[0], pos[1], pos[2]));
               const from: Vec3 = [pos[0] + normal[0] * lift, pos[1] + normal[1] * lift, pos[2] + normal[2] * lift];
-              if (blocked(surfaces, from, l)) continue;
+              if (blocked(surfaces, tree.candidates(from, l, 0, Infinity, scratch), from, l)) continue;
             }
             const h = normalize([l[0] + view[0], l[1] + view[1], l[2] + view[2]]);
             const nDotH = Math.max(normal[0] * h[0] + normal[1] * h[1] + normal[2] * h[2], 0);

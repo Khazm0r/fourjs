@@ -79,19 +79,23 @@ const started = Date.now();
 const now = (): number => (Date.now() - started) / 1000;
 
 /** What a viewer needs to mirror the scene and to run its clock in step with ours. */
-const state = (): string => JSON.stringify({ t: now(), rev: scene.rev, lines: dump(scene.nodes) });
+const state = (lines = dump(scene.nodes)): string => JSON.stringify({ t: now(), rev: scene.rev, lines });
 
 /** Open viewer connections, each with the frame shape it reported. */
 const viewers = new Map<ServerResponse, number | undefined>();
 scene.onChange(() => {
-  if (file !== undefined && fileProblem === undefined) {
+  const saving = file !== undefined && fileProblem === undefined;
+  if (!saving && viewers.size === 0) return;
+  const lines = dump(scene.nodes);
+  if (saving) {
     try {
-      writeFileSync(file, dump(scene.nodes).join('\n') + '\n');
+      writeFileSync(file, lines.join('\n') + '\n');
     } catch (e) {
       console.error(`four.js: cannot write ${file}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
-  const msg = `data: ${state()}\n\n`;
+  if (viewers.size === 0) return;
+  const msg = `data: ${state(lines)}\n\n`;
   for (const v of viewers.keys()) v.write(msg);
 });
 

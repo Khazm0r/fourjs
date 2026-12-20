@@ -1,22 +1,13 @@
-import type { Bounds, MeshType, Nodes, SceneNode, Value } from '../types';
+import type { Bounds, MeshType, Nodes } from '../types';
 import type { Scene } from '../scene';
 import type { Mat4, Vec3 } from '../math';
-import {
-  identity,
-  isMirrored,
-  lookAt,
-  multiply,
-  normalMatrix,
-  normalize,
-  ortho,
-  perspective,
-  transformDir,
-  transformPoint,
-} from '../math';
-import { MESH_TYPES, colorToLinear, resolve } from '../schema';
-import { animate, hasAnimations } from '../anim';
+import { lookAt, multiply, ortho, perspective } from '../math';
+import { MESH_TYPES, colorToSrgb, resolve } from '../schema';
+import { animationFrame } from '../anim';
+import { cameraPose, lights, type Light } from '../frame';
 import { geometryFor } from '../geometry';
-import { bounds, isVisible, shapeMatrix, solidIds, worldMatrix } from '../query';
+import { bounds, isVisible, solidIds } from '../query';
+import { INSTANCE_FLOATS, instanceLayout, packInstances, type Batch, type Instances } from './instances';
 import { MAX_LIGHTS, SHADER, SHADOW_SHADER } from './shader';
 
 const SAMPLE_COUNT = 4;
@@ -35,60 +26,10 @@ export const GLOBALS_BYTES = GLOBALS_FLOATS * 4;
 const SHADOW_SIZE = 2048;
 const SHADOW_FORMAT: GPUTextureFormat = 'depth32float';
 
-// Per-object uniform. Offsets in floats within one slot.
-const OBJECT_SIZE = 160; // bytes used by the WGSL struct
-const OBJECT_STRIDE = 256; // bytes, a multiple of minUniformBufferOffsetAlignment
-const OBJECT_STRIDE_FLOATS = OBJECT_STRIDE / 4;
-const O_MODEL = 0;
-const O_NORMAL = 16;
-const O_COLOR = 32;
-const O_MATERIAL = 36;
-const INITIAL_CAPACITY = 64;
-
-const DEFAULT_LIGHT: SceneNode = { id: '', type: 'light', props: {} };
-const DEFAULT_CAMERA: SceneNode = { id: '', type: 'camera', props: {} };
-const DEFAULT_SUN_DIR: Vec3 = [-1, -2, -1];
-
 interface MeshBuffers {
   vertex: GPUBuffer;
   index: GPUBuffer;
   indexCount: number;
-}
-
-interface Draw {
-  mesh: MeshBuffers;
-  /** The model matrix mirrors, so the triangles reach the screen clockwise. */
-  mirrored: boolean;
-}
-
-function num(v: Value | undefined, fallback: number): number {
-  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
-}
-
-function vec3(v: Value | undefined, fallback: Vec3): Vec3 {
-  if (typeof v === 'object' && v.length >= 3) {
-    return [num(v[0], fallback[0]), num(v[1], fallback[1]), num(v[2], fallback[2])];
-  }
-  return fallback;
-}
-
-function str(v: Value | undefined, fallback: string): string {
-  return typeof v === 'string' ? v : fallback;
-}
-
-/** '#rgb' or '#rrggbb' to sRGB channel values 0..1, without linearizing. */
-function hexToSrgb(hex: string): [number, number, number] {
-  let h = hex.startsWith('#') ? hex.slice(1) : hex;
-  if (h.length === 3) h = h.replace(/./g, (c) => c + c);
-  const n = parseInt(h, 16);
-  if (h.length !== 6 || Number.isNaN(n)) return [0, 0, 0];
-  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
-}
-
-/** World matrix of a light's or camera's parent, identity when it has none. */
-function parentWorld(nodes: Nodes, props: Record<string, Value>): Mat4 {
-  const parent = props['parent'];
-  return typeof parent === 'string' && nodes.has(parent) ? worldMatrix(nodes, parent) : identity();
 }
 
 const SHADOW_PAD = 1.05;
@@ -103,6 +44,10 @@ export function shadowFit(nodes: Nodes): { centre: Vec3; r: number } | null {
   let ids = solidIds(nodes).filter(visible);
   if (ids.length === 0) ids = [...nodes.keys()].filter(visible);
   const box = ids.length === 0 ? null : bounds(nodes, ids, false);
+  return fitSphere(box);
+}
+
+function fitSphere(box: Bounds | null): { centre: Vec3; r: number } | null {
   if (!box) return null;
   const centre: Vec3 = [(box.min[0] + box.max[0]) / 2, (box.min[1] + box.max[1]) / 2, (box.min[2] + box.max[2]) / 2];
   const half = Math.hypot(box.max[0] - box.min[0], box.max[1] - box.min[1], box.max[2] - box.min[2]) / 2;
@@ -166,7 +111,6 @@ export class Renderer {
   private readonly pipeline: GPURenderPipeline;
   /** The same pass for mirrored meshes, whose front faces are clockwise. */
   private readonly mirrorPipeline: GPURenderPipeline;
-  private readonly objectLayout: GPUBindGroupLayout;
   private readonly globalsBuffer: GPUBuffer;
   private readonly globalsGroup: GPUBindGroup;
   private readonly globalsData = new Float32Array(GLOBALS_FLOATS);
@@ -175,15 +119,11 @@ export class Renderer {
   private readonly shadowView: GPUTextureView;
   private readonly shadowBuffer: GPUBuffer;
   private readonly shadowGroup: GPUBindGroup;
-  /** Whether a sun casts shadows in the frame being drawn. */
-  private shadowOn = false;
   private readonly meshes = new Map<MeshType, MeshBuffers>();
-  private readonly meshTypes: ReadonlySet<string> = new Set<string>(MESH_TYPES);
-
-  private objectCapacity = 0;
-  private objectData = new Float32Array(0);
-  private objectBuffer: GPUBuffer | null = null;
-  private objectGroup: GPUBindGroup | null = null;
+  private instanceSource?: Nodes;
+  private instances?: Instances;
+  private instanceBuffer: GPUBuffer | null = null;
+  private shadowMatrix?: Mat4;
 
   private colorTarget: GPUTexture | null = null;
   private depthTarget: GPUTexture | null = null;
@@ -217,18 +157,8 @@ export class Renderer {
     const shadowLayout = device.createBindGroupLayout({
       entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform', minBindingSize: 64 } }],
     });
-    this.objectLayout = device.createBindGroupLayout({
-      entries: [
-        {
-          binding: 0,
-          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-          buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: OBJECT_SIZE },
-        },
-      ],
-    });
-
     const module = device.createShaderModule({ code: SHADER });
-    const layout = device.createPipelineLayout({ bindGroupLayouts: [globalsLayout, this.objectLayout] });
+    const layout = device.createPipelineLayout({ bindGroupLayouts: [globalsLayout] });
     const mainPipeline = (frontFace: GPUFrontFace): GPURenderPipeline =>
       device.createRenderPipeline({
         layout,
@@ -243,6 +173,7 @@ export class Renderer {
                 { shaderLocation: 1, offset: 12, format: 'float32x3' },
               ],
             },
+            instanceLayout(false),
           ],
         },
         fragment: { module, entryPoint: 'fs', targets: [{ format }] },
@@ -277,11 +208,14 @@ export class Renderer {
 
     // Depth only, seen from the sun. Both faces are drawn so a one-sided plane casts a shadow too.
     this.shadowPipeline = device.createRenderPipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [shadowLayout, this.objectLayout] }),
+      layout: device.createPipelineLayout({ bindGroupLayouts: [shadowLayout] }),
       vertex: {
         module: device.createShaderModule({ code: SHADOW_SHADER }),
         entryPoint: 'vs',
-        buffers: [{ arrayStride: 24, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }],
+        buffers: [
+          { arrayStride: 24, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] },
+          instanceLayout(true),
+        ],
       },
       primitive: { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'none' },
       depthStencil: {
@@ -299,7 +233,6 @@ export class Renderer {
     });
 
     for (const type of MESH_TYPES) this.meshes.set(type, this.createMesh(type));
-    this.ensureObjectCapacity(INITIAL_CAPACITY);
 
     this.unsubscribe = scene.onChange(() => this.requestFrame());
     if (typeof ResizeObserver === 'undefined') {
@@ -319,27 +252,28 @@ export class Renderer {
     const depthView = this.depthView;
     if (!colorView || !depthView) return;
 
-    const stored = this.scene.nodes;
-    const nodes = animate(stored, this.now());
-    // Keep drawing while something moves.
-    if (hasAnimations(stored)) this.requestFrame();
-    const sceneNode = nodes.get('scene');
-    const sceneProps = sceneNode ? resolve(sceneNode) : {};
-
-    this.writeGlobals(nodes, sceneProps, canvas.width / canvas.height);
-    const draws = this.writeObjects(nodes);
-    const objectBuffer = this.objectBuffer;
-    const objectGroup = this.objectGroup;
-    if (!objectBuffer || !objectGroup) return;
-
-    device.queue.writeBuffer(this.globalsBuffer, 0, this.globalsData);
-    if (draws.length > 0) {
-      device.queue.writeBuffer(objectBuffer, 0, this.objectData, 0, draws.length * OBJECT_STRIDE_FLOATS);
+    const { nodes, meshes, moving } = animationFrame(this.scene.nodes, this.now());
+    if (moving) this.requestFrame();
+    const sceneProps = resolve(nodes.get('scene')!);
+    const lamps = lights(nodes);
+    const shadowSlot = lamps.findIndex((l) => l.shadow);
+    const instances = this.prepareInstances(meshes, shadowSlot >= 0);
+    const fit = fitSphere(instances.solids ?? instances.casters);
+    this.writeGlobals(nodes, sceneProps['ambient'] as number, canvas.width / canvas.height, lamps, fit ? shadowSlot : -1);
+    let updateShadow = false;
+    if (fit) {
+      const { viewProj, texel } = shadowProjection(fit, lamps[shadowSlot]!.v, instances.casters);
+      this.globalsData.set(viewProj, G_SHADOW);
+      this.globalsData[G_PARAMS + 3] = texel;
+      const previous = this.shadowMatrix;
+      updateShadow = !previous || viewProj.some((v, i) => v !== previous[i]);
+      this.shadowMatrix = viewProj;
     }
 
-    const bg = hexToSrgb(str(sceneProps['bg'], '#1a1d23'));
+    device.queue.writeBuffer(this.globalsBuffer, 0, this.globalsData);
+    const bg = colorToSrgb(sceneProps['bg'] as string);
     const encoder = device.createCommandEncoder();
-    if (this.shadowOn) {
+    if (updateShadow) {
       device.queue.writeBuffer(this.shadowBuffer, 0, this.globalsData, G_SHADOW, 16);
       const shadowPass = encoder.beginRenderPass({
         colorAttachments: [],
@@ -350,18 +284,8 @@ export class Renderer {
           depthStoreOp: 'store',
         },
       });
-      shadowPass.setPipeline(this.shadowPipeline);
       shadowPass.setBindGroup(0, this.shadowGroup);
-      let shadowBound: MeshBuffers | null = null;
-      draws.forEach((draw, i) => {
-        if (draw.mesh !== shadowBound) {
-          shadowBound = draw.mesh;
-          shadowPass.setVertexBuffer(0, draw.mesh.vertex);
-          shadowPass.setIndexBuffer(draw.mesh.index, 'uint16');
-        }
-        shadowPass.setBindGroup(1, objectGroup, [i * OBJECT_STRIDE]);
-        shadowPass.drawIndexed(draw.mesh.indexCount);
-      });
+      this.drawBatches(shadowPass, instances.batches, true);
       shadowPass.end();
     }
     const pass = encoder.beginRenderPass({
@@ -382,22 +306,7 @@ export class Renderer {
       },
     });
     pass.setBindGroup(0, this.globalsGroup);
-    let bound: MeshBuffers | null = null;
-    let pipeline: GPURenderPipeline | null = null;
-    draws.forEach((draw, i) => {
-      const wanted = draw.mirrored ? this.mirrorPipeline : this.pipeline;
-      if (wanted !== pipeline) {
-        pipeline = wanted;
-        pass.setPipeline(wanted);
-      }
-      if (draw.mesh !== bound) {
-        bound = draw.mesh;
-        pass.setVertexBuffer(0, draw.mesh.vertex);
-        pass.setIndexBuffer(draw.mesh.index, 'uint16');
-      }
-      pass.setBindGroup(1, objectGroup, [i * OBJECT_STRIDE]);
-      pass.drawIndexed(draw.mesh.indexCount);
-    });
+    this.drawBatches(pass, instances.batches, false);
     pass.end();
     device.queue.submit([encoder.finish()]);
   }
@@ -417,7 +326,9 @@ export class Renderer {
     this.frame = 0;
     this.colorTarget?.destroy();
     this.depthTarget?.destroy();
-    this.objectBuffer?.destroy();
+    this.instanceBuffer?.destroy();
+    this.instances = undefined;
+    this.instanceSource = undefined;
     this.globalsBuffer.destroy();
     this.shadowBuffer.destroy();
     this.shadowTexture.destroy();
@@ -492,140 +403,63 @@ export class Renderer {
     return { vertex, index, indexCount: geometry.indices.length };
   }
 
-  private ensureObjectCapacity(count: number): void {
-    if (count <= this.objectCapacity && this.objectBuffer) return;
-    let capacity = Math.max(this.objectCapacity, INITIAL_CAPACITY);
-    while (capacity < count) capacity *= 2;
-    this.objectBuffer?.destroy();
-    this.objectCapacity = capacity;
-    this.objectData = new Float32Array(capacity * OBJECT_STRIDE_FLOATS);
-    this.objectBuffer = this.device.createBuffer({
-      size: capacity * OBJECT_STRIDE,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this.objectGroup = this.device.createBindGroup({
-      layout: this.objectLayout,
-      entries: [{ binding: 0, resource: { buffer: this.objectBuffer, offset: 0, size: OBJECT_SIZE } }],
-    });
+  /** Scene edits, undo/redo and animated meshes supply a different map.
+   * Resizing, snapshots and camera-only motion reuse the previous upload. */
+  private prepareInstances(source: Nodes, shadows: boolean): Instances {
+    if (this.instanceSource === source && this.instances) return this.instances;
+    const previous = this.instances?.data ?? new Float32Array(0);
+    const instances = packInstances(source, shadows, previous);
+    if (instances.data !== previous) {
+      this.instanceBuffer?.destroy();
+      this.instanceBuffer = this.device.createBuffer({
+        size: instances.data.byteLength,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+    }
+    if (instances.count > 0) {
+      this.device.queue.writeBuffer(this.instanceBuffer!, 0, instances.data, 0, instances.count * INSTANCE_FLOATS);
+    }
+    this.shadowMatrix = undefined;
+    this.instanceSource = source;
+    this.instances = instances;
+    return instances;
   }
 
-  private writeGlobals(nodes: Nodes, sceneProps: Record<string, Value>, aspect: number): void {
+  private drawBatches(pass: GPURenderPassEncoder, batches: readonly Batch[], shadow: boolean): void {
+    if (!this.instanceBuffer || batches.length === 0) return;
+    pass.setVertexBuffer(1, this.instanceBuffer);
+    let pipeline: GPURenderPipeline | undefined;
+    let bound: MeshBuffers | undefined;
+    for (const batch of batches) {
+      const wanted = shadow ? this.shadowPipeline : batch.mirrored ? this.mirrorPipeline : this.pipeline;
+      if (pipeline !== wanted) {
+        pipeline = wanted;
+        pass.setPipeline(wanted);
+      }
+      const mesh = this.meshes.get(batch.type)!;
+      if (bound !== mesh) {
+        bound = mesh;
+        pass.setVertexBuffer(0, mesh.vertex);
+        pass.setIndexBuffer(mesh.index, 'uint16');
+      }
+      pass.drawIndexed(mesh.indexCount, batch.count, 0, 0, batch.first);
+    }
+  }
+
+  private writeGlobals(nodes: Nodes, ambient: number, aspect: number, lamps: readonly Light[], shadowSlot: number): void {
     const g = this.globalsData;
     g.fill(0);
-
-    // Camera: scene.cam, else the first camera in map order, else the defaults.
-    let camera: SceneNode | undefined;
-    const camRef = sceneProps['cam'];
-    if (typeof camRef === 'string') {
-      const node = nodes.get(camRef);
-      if (node?.type === 'camera') camera = node;
-    }
-    if (!camera) {
-      for (const node of nodes.values()) {
-        if (node.type === 'camera') {
-          camera = node;
-          break;
-        }
-      }
-    }
-    const cam = resolve(camera ?? DEFAULT_CAMERA);
-    const camWorld = parentWorld(nodes, cam);
-    const eye = transformPoint(camWorld, vec3(cam['pos'], [4, 3, 6]));
-    const target = transformPoint(camWorld, vec3(cam['target'], [0, 0, 0]));
-    const projection = perspective(num(cam['fov'], 50), aspect, num(cam['near'], 0.1), num(cam['far'], 1000));
-    g.set(multiply(projection, lookAt(eye, target)), G_VIEW_PROJ);
+    const { eye, target, fov, near, far } = cameraPose(nodes);
+    g.set(multiply(perspective(fov, aspect, near, far), lookAt(eye, target)), G_VIEW_PROJ);
     g.set(eye, G_CAM_POS);
-
-    // Lights: the first MAX_LIGHTS visible ones, else one built-in sun.
-    let count = 0;
-    // The first sun that asks for it casts shadows.
-    let shadowSlot = -1;
-    let towardsSun: Vec3 = [0, 1, 0];
-    const add = (props: Record<string, Value>, world: Mat4): void => {
-      const towards = this.writeLight(count, props, world);
-      if (towards && shadowSlot < 0 && props['shadow'] === true) {
-        shadowSlot = count;
-        towardsSun = towards;
-      }
-      count++;
-    };
-    for (const node of nodes.values()) {
-      if (count >= MAX_LIGHTS) break;
-      if (node.type !== 'light' || !isVisible(nodes, node.id)) continue;
-      const props = resolve(node);
-      add(props, parentWorld(nodes, props));
-    }
-    if (count === 0) add(resolve(DEFAULT_LIGHT), identity());
-
-    g[G_PARAMS] = num(sceneProps['ambient'], 0.25);
-    g[G_PARAMS + 1] = count;
-
-    const fit = shadowSlot < 0 ? null : shadowFit(nodes);
-    this.shadowOn = fit !== null;
-    g[G_PARAMS + 2] = fit ? shadowSlot : -1;
-    if (fit) {
-      const casters = bounds(nodes, [...nodes.keys()].filter((id) => isVisible(nodes, id)), false);
-      const { viewProj, texel } = shadowProjection(fit, towardsSun, casters);
-      g.set(viewProj, G_SHADOW);
-      g[G_PARAMS + 3] = texel;
-    }
-  }
-
-  /** Returns the unit vector towards the light for a sun, null for a point light. */
-  private writeLight(slot: number, props: Record<string, Value>, world: Mat4): Vec3 | null {
-    const g = this.globalsData;
-    const o = G_LIGHTS + slot * LIGHT_FLOATS;
-    if (props['kind'] === 'point') {
-      g.set(transformPoint(world, vec3(props['pos'], [0, 0, 0])), o);
-      g[o + 3] = 1;
-    } else {
-      // `dir` is where the light travels; the shader wants the unit vector towards the light.
-      let d = normalize(transformDir(world, vec3(props['dir'], DEFAULT_SUN_DIR)));
-      if (!(Math.hypot(d[0], d[1], d[2]) > 0.5)) d = normalize(DEFAULT_SUN_DIR);
-      g[o] = -d[0];
-      g[o + 1] = -d[1];
-      g[o + 2] = -d[2];
-      g[o + 3] = 0;
-    }
-    const color = colorToLinear(str(props['color'], '#fff'));
-    const intensity = num(props['intensity'], 1);
-    g[o + 4] = color[0] * intensity;
-    g[o + 5] = color[1] * intensity;
-    g[o + 6] = color[2] * intensity;
-    g[o + 7] = 0;
-    return g[o + 3] === 0 ? [g[o] as number, g[o + 1] as number, g[o + 2] as number] : null;
-  }
-
-  /** Fills the per-object slots for every visible mesh and returns the draws, grouped by mesh type. */
-  private writeObjects(nodes: Nodes): Draw[] {
-    const visible: SceneNode[] = [];
-    for (const node of nodes.values()) {
-      if (this.meshTypes.has(node.type) && isVisible(nodes, node.id)) visible.push(node);
-    }
-    this.ensureObjectCapacity(visible.length);
-
-    const draws: Draw[] = [];
-    const data = this.objectData;
-    for (const [type, mesh] of this.meshes) {
-      for (const node of visible) {
-        if (node.type !== type) continue;
-        const o = draws.length * OBJECT_STRIDE_FLOATS;
-        const props = resolve(node);
-        const model = multiply(worldMatrix(nodes, node.id), shapeMatrix(node));
-        const color = colorToLinear(str(props['color'], '#ccc'));
-        data.set(model, o + O_MODEL);
-        data.set(normalMatrix(model), o + O_NORMAL);
-        data[o + O_COLOR] = color[0];
-        data[o + O_COLOR + 1] = color[1];
-        data[o + O_COLOR + 2] = color[2];
-        data[o + O_COLOR + 3] = 1;
-        data[o + O_MATERIAL] = num(props['metal'], 0);
-        data[o + O_MATERIAL + 1] = num(props['rough'], 0.5);
-        data[o + O_MATERIAL + 2] = 0;
-        data[o + O_MATERIAL + 3] = 0;
-        draws.push({ mesh, mirrored: isMirrored(model) });
-      }
-    }
-    return draws;
+    g[G_PARAMS] = ambient;
+    g[G_PARAMS + 1] = lamps.length;
+    g[G_PARAMS + 2] = shadowSlot;
+    lamps.forEach((lamp, i) => {
+      const offset = G_LIGHTS + i * LIGHT_FLOATS;
+      g.set(lamp.v, offset);
+      g[offset + 3] = lamp.point ? 1 : 0;
+      g.set(lamp.color, offset + 4);
+    });
   }
 }

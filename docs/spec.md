@@ -83,15 +83,19 @@ show up in `get`:
   everything, or of `id` and what is below it, fill the frame with a small margin. `all` leaves
   out planes, so a wide ground does not push the camera away (planes are used only when there is
   nothing else), and invisible meshes. The viewing direction is kept. For a camera with a
-  parent, `pos` and `target` are stored in the parent's space. If the farthest corner of the
+  parent, `pos` and `target` are stored in the parent's space. Small objects and scaled rigs
+  use up to four decimal places when two would move the frame too far. The closest corner
+  must clear the near plane. If the farthest corner of the
   fitted content, measured along the viewing direction, lies beyond `far`, `far` is raised to
-  twice that distance.
+  twice that distance. An animation driving `far` blocks that adjustment.
   The frame's shape comes from the host (`exec(scene, input, { aspect })`), 16:9 by default.
 
 `bottom`, `on` and `fit` measure the scene as it is at second 0, which is what `view`, `bounds`
 and `pick` answer for. A helper is an error, and writes nothing, when an anim drives a number
 it would write (`bottom`, `on`: `pos.y`; `on` when it centres: also `pos.x`, `pos.z`; `xz`: `pos.x`,
 `pos.z`; `fit`: `pos.*`, `target.*`): `pos.y of 'b' is driven by anim 'k'; remove it or set from/to`.
+When a rotated parent translates a vertical move into a local X or Z change, `on` checks
+those components as well.
 
 ### Values
 
@@ -202,9 +206,12 @@ Query output formats:
   (a new scene, or `get scene` without scene props).
 - `bounds a` -> `a min=x,y,z max=x,y,z` (always three components, never collapsed).
   A node with no geometry below it prints `a empty`. Without ids the label is `scene`.
-- `diff 3` -> `-id` lines, then `+id ...` lines, then `=id key=value` lines holding only
+- `diff 3` -> surviving children of removed parents are detached first with
+  `=id parent=none` to preserve their insertion order. Then come `-id` lines,
+  `+id ...` lines and `=id key=value` lines holding only
   changed keys (a key reset to its default prints the default). `same` when nothing differs.
-  Added nodes come in the scene's order. An added node whose parent is added after it is
+  Added nodes come in the scene's order. A reordered node can be removed and re-added even if
+  all its properties are unchanged. An added node whose parent is added after it is
   printed without the parent path, an added anim whose target is added after it without
   `target`; a `=id parent=.. target=..` line follows the `+` lines.
 - `pick .5,.5` -> `ball d=7.21 at=.3,.62,1.9` (distance from the camera, world position of the hit), or `none`.
@@ -350,6 +357,14 @@ export function diffNodes(from: Nodes, to: Nodes): string[]; // lines for `diff`
 export function dump(nodes: Nodes, ids?: readonly string[]): string[]; // lines for `get`
 ```
 
+### `src/frame.ts` and `src/ray-index.ts`
+
+Both renderers use `cameraPose` and `lights` to resolve parent transforms, defaults,
+intensities and the shadow source. The CPU paths for `view` and `renderImage` use a
+bounding volume hierarchy over visible, invertible meshes for scenes with four or more
+targets. Every candidate still goes through the primitive intersection test. The original
+target order breaks ties. The single-ray `pick` query scans the targets directly.
+
 ### `src/look.ts`
 
 ```ts
@@ -361,6 +376,7 @@ export function view(nodes: Nodes, aspect: number): View;
 `view` reply; invisible meshes are in none of the lists. A solid is only hit from outside, for
 every shape including the cone. A mesh no ray of the grid hit is `hidden` only when a ray at
 its centre or at a corner of its box enters it and another node is nearer on that ray.
+The grid has 108 rows and at most 2048 columns. Invalid aspect ratios fall back to 16:9.
 
 ### `src/anim.ts`
 
@@ -375,7 +391,8 @@ export function hasAnimations(nodes: Nodes): boolean;
 export function renderImage(nodes: Nodes, width: number, height: number, samples?: number): Image; // RGB bytes, rows from the top
 ```
 A CPU ray caster over the exact primitives with the lighting of `render/shader.ts`.
-The two must be changed together. Both use at most 8 lights (`MAX_LIGHTS` in `render/shader.ts`),
+Image dimensions must be positive integers and the sample count must be finite.
+Keep the shader and CPU lighting in sync. Both use at most 8 lights (`MAX_LIGHTS` in `schema.ts`),
 and the shadow sun is the first visible sun with `shadow=1` among them. Shadows have no fixed
 lengths: a blocker counts at any distance, and the surface offset scales with the coordinates.
 
@@ -383,7 +400,7 @@ lengths: a blocker counts at any distance, and the surface offset scales with th
 
 ```ts
 export class Renderer {
-  static create(canvas: HTMLCanvasElement, scene: Scene): Promise<Renderer>; // rejects with Error('WebGPU not available') when unsupported
+  static create(canvas: HTMLCanvasElement, scene: Scene, now?: () => number): Promise<Renderer>; // optional clock in seconds
   render(): void;          // draws now
   snapshot(): string;      // renders and returns a PNG data URL
   destroy(): void;
@@ -399,6 +416,12 @@ fitted region casts nothing onto it. The shader's depth bias is one texel in wor
 A mesh whose matrix mirrors it (negative determinant) is drawn with a second pipeline whose
 front face is clockwise, so it looks the same as in the CPU renderer.
 The renderer redraws on scene changes (coalesced with requestAnimationFrame) and on canvas resize.
+After the final sample of a one-shot animation the frame loop stops if no other track needs it.
+Call `render()` to seek a custom clock after the loop has stopped.
+`render/instances.ts` packs visible meshes into 160-byte instance records. Each pass draws
+one batch per consecutive run of the same mesh and winding in mesh-type order. Camera-only
+motion reuses the upload and shadow map. Moving the shadow sun refreshes the map.
+Changing the stored scene or animating a mesh or group refreshes the instance data.
 
 ### `src/index.ts`
 

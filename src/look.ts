@@ -5,8 +5,10 @@
 import type { MeshType, Nodes, SceneNode } from './types';
 import { cameraAxes, invert, multiply, transformDir, transformPoint } from './math';
 import type { Mat4, Vec3 } from './math';
-import { MESH_TYPES, resolve } from './schema';
-import { isVisible, shapeMatrix, unitHalf, worldMatrix } from './query';
+import { MESH_TYPES } from './schema';
+import { cameraPose } from './frame';
+import { isVisible, meshBounds, shapeMatrix, unitHalf, worldMatrix } from './query';
+import { RayIndex } from './ray-index';
 
 export interface Camera {
   eye: Vec3;
@@ -20,34 +22,10 @@ export interface Camera {
   far: number;
 }
 
-const DEFAULT_CAMERA: SceneNode = { id: '', type: 'camera', props: {} };
-
-/** The camera the renderer uses: scene.cam, else the first camera node, else the defaults. */
+/** The same camera pose and axes as the forward pass. */
 export function activeCamera(nodes: Nodes): Camera {
-  let node: SceneNode | undefined;
-  const ref = nodes.get('scene')?.props['cam'];
-  if (typeof ref === 'string' && nodes.get(ref)?.type === 'camera') node = nodes.get(ref);
-  if (!node) for (const n of nodes.values()) if (n.type === 'camera') { node = n; break; }
-  const cam = resolve(node ?? DEFAULT_CAMERA);
-  let eye = cam['pos'] as unknown as Vec3;
-  let target = cam['target'] as unknown as Vec3;
-  const parent = cam['parent'];
-  if (typeof parent === 'string') {
-    const m = worldMatrix(nodes, parent);
-    eye = transformPoint(m, eye);
-    target = transformPoint(m, target);
-  }
-  // The axes math.lookAt uses, so rays agree with the rendered image.
-  const { x, y, z } = cameraAxes(eye, target);
-  return {
-    eye,
-    x,
-    y,
-    z,
-    half: Math.tan(((cam['fov'] as number) * Math.PI) / 360),
-    near: cam['near'] as number,
-    far: cam['far'] as number,
-  };
+  const { eye, target, near, far, fov } = cameraPose(nodes);
+  return { eye, ...cameraAxes(eye, target), half: Math.tan((fov * Math.PI) / 360), near, far };
 }
 
 /** Ray direction through frame point (u, v), both 0..1 from the top left. Its forward component is 1, so t is depth. */
@@ -197,6 +175,7 @@ function enterUnit(type: MeshType, o: Vec3, d: Vec3, tMin: number): number {
 export interface Target {
   id: string;
   type: MeshType;
+  model: Mat4;
   inverse: Mat4;
 }
 
@@ -204,10 +183,15 @@ export function targets(nodes: Nodes): Target[] {
   const out: Target[] = [];
   for (const n of nodes.values()) {
     if (!(MESH_TYPES as readonly string[]).includes(n.type) || !isVisible(nodes, n.id)) continue;
-    const inverse = invert(multiply(worldMatrix(nodes, n.id), shapeMatrix(n)));
-    if (inverse) out.push({ id: n.id, type: n.type as MeshType, inverse });
+    const model = multiply(worldMatrix(nodes, n.id), shapeMatrix(n));
+    const inverse = invert(model);
+    if (inverse) out.push({ id: n.id, type: n.type as MeshType, model, inverse });
   }
   return out;
+}
+
+export function rayIndex(list: readonly Target[]): RayIndex {
+  return new RayIndex(list.length, (i) => meshBounds(list[i]!.type, list[i]!.model));
 }
 
 export interface Hit {
@@ -264,6 +248,7 @@ export interface View {
 }
 
 const GRID_H = 108;
+const MAX_GRID_W = 2048;
 
 /** Where a world point lies for the camera: frame coordinates times depth, and the depth along the viewing direction. */
 function toCamera(c: Camera, p: Vec3): Vec3 {
@@ -277,9 +262,12 @@ function toCamera(c: Camera, p: Vec3): Vec3 {
 
 /** Samples the frame with a grid of rays and reports what the camera sees. */
 export function view(nodes: Nodes, aspect: number): View {
+  if (!Number.isFinite(aspect) || aspect <= 0) aspect = 16 / 9;
   const cam = activeCamera(nodes);
   const list = targets(nodes);
-  const w = Math.max(1, Math.round(GRID_H * aspect));
+  const tree = rayIndex(list);
+  const scratch: number[] = [];
+  const w = Math.min(MAX_GRID_W, Math.max(1, Math.round(GRID_H * aspect)));
   const h = GRID_H;
   const local = list.map((t) => transformPoint(t.inverse, cam.eye));
   const front = list.map(() => 0);
@@ -295,13 +283,13 @@ export function view(nodes: Nodes, aspect: number): View {
       let best = cam.far;
       let who = -1;
       hits.length = 0;
-      for (let k = 0; k < list.length; k++) {
+      for (const k of tree.candidates(cam.eye, dir, cam.near, cam.far, scratch)) {
         const t = list[k] as Target;
         const hit = hitUnit(t.type, local[k] as Vec3, transformDir(t.inverse, dir), cam.near);
-        if (hit === Infinity || hit > cam.far) continue;
+        if (hit >= cam.far) continue;
         any[k] = (any[k] as number) + 1;
         hits.push(k);
-        if (hit < best) {
+        if (hit < best || (hit === best && k < who)) {
           best = hit;
           who = k;
         }
@@ -324,12 +312,12 @@ export function view(nodes: Nodes, aspect: number): View {
     }
   }
   const total = w * h;
-  const out: View = { seen: [], hidden: [], hiddenBy: {}, unseen: [], offscreen: [], background: empty / total };
+  const out: View = { seen: [], hidden: [], hiddenBy: Object.create(null), unseen: [], offscreen: [], background: empty / total };
   const index = new Map(list.map((t, k) => [t.id, k]));
   const tanH = cam.half * aspect;
   /** Sorts a mesh that no ray of the grid hit into hidden, unseen or offscreen. */
   const missed = (n: SceneNode, k: number | undefined): void => {
-    const model = multiply(worldMatrix(nodes, n.id), shapeMatrix(n));
+    const model = k === undefined ? multiply(worldMatrix(nodes, n.id), shapeMatrix(n)) : list[k]!.model;
     const half = unitHalf(n);
     // The centre of the mesh, then the corners of the box around it.
     const points: Vec3[] = [toCamera(cam, transformPoint(model, [0, 0, 0]))];
@@ -361,12 +349,12 @@ export function view(nodes: Nodes, aspect: number): View {
         return hitUnit(t.type, local[j] as Vec3, transformDir(t.inverse, dir), cam.near);
       };
       let best = cast(k);
-      if (best > cam.far) continue;
+      if (best >= cam.far) continue;
       let by = -1;
-      for (let j = 0; j < list.length; j++) {
+      for (const j of tree.candidates(cam.eye, dir, cam.near, best, scratch)) {
         if (j === k) continue;
         const hit = cast(j);
-        if (hit < best) {
+        if (hit < best || (hit === best && j < by)) {
           best = hit;
           by = j;
         }

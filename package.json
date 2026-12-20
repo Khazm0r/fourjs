@@ -10,7 +10,8 @@
     "mcp": "node dist/mcp/server.cjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "bench": "vite-node bench/tokens.ts"
+    "bench": "vite-node bench/tokens.ts",
+    "bench:runtime": "vite-node bench/runtime.ts"
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",

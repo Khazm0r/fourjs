@@ -189,9 +189,9 @@ JSON.stringify(out)`,
 +bob anim target=cabin prop=pos.y from=1.05 to=1.3 loop=pingpong`,
     three: `const car = scene.getObjectByName('car');
 const cabin = scene.getObjectByName('cabin');
-const clock = new THREE.Clock();
+const timer = new THREE.Timer();
 renderer.setAnimationLoop(() => {
-  const t = clock.getElapsedTime();
+  const t = timer.update().getElapsed();
   car.rotation.y = Math.PI / 6 + ((t / 4) % 1) * Math.PI * 2;
   const p = t % 2;
   cabin.position.y = 1.05 + 0.25 * (p < 1 ? p : 2 - p);

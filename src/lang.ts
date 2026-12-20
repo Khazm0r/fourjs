@@ -1,9 +1,9 @@
 // The four.js command language (spec section 2): parse a batch, apply it atomically, print terse replies.
 
 import type { Nodes, NodeType, Op, PropSpec, Raw, SceneNode } from './types';
-import { Scene } from './scene';
+import { draftEdits, type Scene } from './scene';
 import { MESH_TYPES, TYPES, TYPE_NOTES, formatDefault, formatNum, formatValue, suggest } from './schema';
-import { bounds, childrenOf, solidIds } from './query';
+import { bounds, childIndex, descendants, solidIds } from './query';
 import { pick, view } from './look';
 import { animate } from './anim';
 
@@ -72,17 +72,16 @@ function noNode(ids: Ids, id: string): string {
 function ordered(nodes: Nodes, only: ReadonlySet<string>): SceneNode[] {
   const out: SceneNode[] = [];
   const seen = new Set<string>();
-  const visit = (n: SceneNode): void => {
-    if (seen.has(n.id) || n.type === 'scene') return;
-    seen.add(n.id);
-    const p = parentOf(n);
-    const pn = p === undefined ? undefined : nodes.get(p);
-    if (pn) visit(pn);
-    if (only.has(n.id)) out.push(n);
-  };
   for (const id of only) {
-    const n = nodes.get(id);
-    if (n) visit(n);
+    const chain: SceneNode[] = [];
+    let n = nodes.get(id);
+    while (n && n.type !== 'scene' && !seen.has(n.id)) {
+      seen.add(n.id);
+      if (only.has(n.id)) chain.push(n);
+      const parent = parentOf(n);
+      n = parent === undefined ? undefined : nodes.get(parent);
+    }
+    while (chain.length) out.push(chain.pop()!);
   }
   return out;
 }
@@ -141,43 +140,37 @@ export function dump(nodes: Nodes, ids?: readonly string[]): string[] {
 
 /** Lines for `diff`: removals, additions, then changed keys. Replaying them on `from` yields `to`. */
 export function diffNodes(from: Nodes, to: Nodes): string[] {
-  // Nodes that do not survive the removal lines: gone or retyped ones and, since a removal
-  // takes descendants along, everything that was below them in `from`.
-  const dead = new Set<string>();
-  for (const n of from.values()) {
-    if (n.type === 'scene') continue;
-    const t = to.get(n.id);
-    if (!t || t.type !== n.type) dead.add(n.id);
-  }
-  const isDead = (n: SceneNode): boolean => {
-    const trail = new Set<string>();
-    let cur: SceneNode | undefined = n;
-    while (cur && !trail.has(cur.id)) {
-      if (dead.has(cur.id)) return true;
-      trail.add(cur.id);
-      const p = parentOf(cur);
-      cur = p === undefined ? undefined : from.get(p);
-    }
-    return false;
-  };
-  for (const n of from.values()) if (n.type !== 'scene' && isDead(n)) dead.add(n.id);
-
-  const lines: string[] = [];
-  for (const n of from.values()) {
-    if (!dead.has(n.id)) continue;
-    const p = parentOf(n);
-    if (p === undefined || !dead.has(p)) lines.push(`-${n.id}`);
-  }
-
-  // Added nodes in the order `to` holds them, which is the order a replay appends them in.
-  const added: SceneNode[] = [];
+  // Adds append to the map. Only a prefix of the target order that is also a
+  // subsequence of the original can stay in place. Order selects the camera,
+  // shadow sun, overlapping animations and equal-depth picks.
+  const positions = new Map<string, number>();
+  for (const id of from.keys()) positions.set(id, positions.size);
   const kept = new Set<string>();
+  const added: SceneNode[] = [];
+  let last = -1;
   for (const n of to.values()) {
     if (n.type === 'scene') continue;
-    if (!from.has(n.id) || dead.has(n.id)) added.push(n);
-    else kept.add(n.id);
+    const pos = positions.get(n.id);
+    if (added.length === 0 && pos !== undefined && pos > last && from.get(n.id)?.type === n.type) {
+      kept.add(n.id);
+      last = pos;
+    } else added.push(n);
   }
-  lines.push(...addLines(added));
+
+  // Detach surviving children before a cascading removal. Otherwise adding
+  // them back would move them behind their surviving siblings.
+  const detach: string[] = [];
+  const lines: string[] = [];
+  for (const n of from.values()) {
+    if (n.type === 'scene') continue;
+    const p = parentOf(n);
+    const losesParent = p !== undefined && !kept.has(p);
+    if (kept.has(n.id)) {
+      if (losesParent) detach.push(n.id);
+    } else if (!losesParent) lines.push(`-${n.id}`);
+  }
+  if (detach.length > 0) lines.unshift(`=${detach.join(',')} parent=none`);
+  for (const line of addLines(added)) lines.push(line);
 
   // Parents first, so replaying a reparenting never passes through a cycle.
   const changed = ordered(to, kept);
@@ -190,11 +183,11 @@ export function diffNodes(from: Nodes, to: Nodes): string[] {
     for (const [key, spec] of Object.entries(specsOf(n.type))) {
       const a = old.props[key];
       const b = n.props[key];
-      const fa = a === undefined ? undefined : formatValue(a);
+      // A reference to a removed node has already been cleared, even if its id returns.
+      const cleared = spec.kind === 'ref' && typeof a === 'string' && from.has(a) && !kept.has(a);
+      const fa = a === undefined || cleared ? undefined : formatValue(a);
       const fb = b === undefined ? undefined : formatValue(b);
-      // A ref to a removed node was cleared by the removal, so it has to be set again.
-      const cleared = spec.kind === 'ref' && typeof a === 'string' && dead.has(a) && b !== undefined;
-      if (fa !== fb || cleared) s += ` ${key}=${fb ?? formatDefault(spec)}`;
+      if (fa !== fb) s += ` ${key}=${fb ?? formatDefault(spec)}`;
     }
     if (s !== '') lines.push(`=${n.id}${s}`);
   }
@@ -213,36 +206,9 @@ function parseProps(tokens: readonly string[], errors: string[]): Record<string,
 }
 
 function splitIds(tokens: readonly string[]): string[] {
-  const ids: string[] = [];
-  for (const t of tokens) for (const id of t.split(',')) if (id !== '' && !ids.includes(id)) ids.push(id);
-  return ids;
-}
-
-/** A throwaway scene holding the same nodes in the same order, for validating a batch without committing it. */
-function copyOf(nodes: Nodes): Scene {
-  const copy = new Scene();
-  const ops: Op[] = [];
-  // A node may be stored before its parent, an anim before its target: such refs are set once every node exists.
-  const late: Op[] = [];
-  const done = new Set<string>();
-  for (const n of nodes.values()) {
-    if (n.type === 'scene') continue;
-    const now: Record<string, Raw> = {};
-    const wait: Record<string, Raw> = {};
-    for (const [key, v] of Object.entries(n.props)) {
-      const later = specsOf(n.type)[key]?.kind === 'ref' && typeof v === 'string' && !done.has(v);
-      (later ? wait : now)[key] = v;
-    }
-    ops.push({ op: 'add', id: n.id, type: n.type, props: now });
-    if (Object.keys(wait).length > 0) late.push({ op: 'set', id: n.id, props: wait });
-    done.add(n.id);
-  }
-  ops.push(...late);
-  const sc = nodes.get('scene');
-  if (sc && Object.keys(sc.props).length > 0) ops.push({ op: 'set', id: 'scene', props: sc.props });
-  const r = copy.apply(ops);
-  if (!r.ok) throw new Error(`four.js: cannot replay scene: ${r.errors.map((e) => e.msg).join('; ')}`);
-  return copy;
+  const ids = new Set<string>();
+  for (const t of tokens) for (const id of t.split(',')) if (id !== '') ids.add(id);
+  return [...ids];
 }
 
 /** One `err` line per problem, by statement; a problem that repeats on its line is printed once. */
@@ -309,7 +275,8 @@ export function reference(): string {
 function runQuery(scene: Scene, q: Query, out: string[], aspect: number, time: number): void {
   const nodes = scene.nodes;
   /** The scene as it looks at `time`; `get`, `ls` and `diff` always show the stored one. */
-  const moving = (): Nodes => animate(nodes, time);
+  let posed: Nodes | undefined;
+  const moving = (): Nodes => (posed ??= animate(nodes, time));
   switch (q.cmd) {
     case 'ls': {
       const items: string[] = [];
@@ -333,17 +300,8 @@ function runQuery(scene: Scene, q: Query, out: string[], aspect: number, time: n
       const r = view(moving(), aspect);
       const f = (n: number): string => formatNum(Math.round(n * 100) / 100);
       // With ids: only those nodes and what is below them, and no background line.
-      const below = (id: string, into: Set<string>): Set<string> => {
-        if (into.has(id)) return into;
-        into.add(id);
-        for (const c of childrenOf(nodes, id)) below(c, into);
-        return into;
-      };
-      let only: Set<string> | undefined;
-      if (q.ids.length > 0) {
-        only = new Set<string>();
-        for (const id of q.ids) below(id, only);
-      }
+      const kids = q.ids.length > 0 ? childIndex(nodes) : undefined;
+      const only = kids ? descendants(kids, q.ids) : undefined;
       const wanted = (id: string): boolean => only === undefined || only.has(id);
       const isMesh = (id: string): boolean => (MESH_TYPES as readonly string[]).includes(nodes.get(id)?.type ?? '');
       for (const s of r.seen) {
@@ -365,19 +323,21 @@ function runQuery(scene: Scene, q: Query, out: string[], aspect: number, time: n
       if (unseen.length > 0) out.push(`unseen ${unseen.join(' ')}`);
       if (offscreen.length > 0) out.push(`offscreen ${offscreen.join(' ')}`);
       if (only === undefined) out.push(`bg ${pct(r.background)}`);
-      else for (const id of q.ids) if (![...below(id, new Set())].some(isMesh)) out.push(`${id} nothing to see`);
+      else for (const id of q.ids) if (![...descendants(kids!, [id])].some(isMesh)) out.push(`${id} nothing to see`);
       return;
     }
     case 'get': {
       const lines = dump(nodes, q.ids);
       if (lines.length === 0) out.push('empty');
-      else out.push(...lines);
+      else for (const line of lines) out.push(line);
       return;
     }
     case 'bounds': {
+      const kids = q.ids.some((id) => id !== 'scene') ? childIndex(nodes) : undefined;
       for (const id of q.ids.length > 0 ? q.ids : ['scene']) {
         // Without ids: everything but planes, as for a camera `fit=all`, so a wide ground does not hide the rest.
-        const b = id === 'scene' ? bounds(moving(), solidIds(nodes), false) : bounds(moving(), [id]);
+        const ids = id === 'scene' ? solidIds(nodes) : [...descendants(kids!, [id])];
+        const b = bounds(moving(), ids, false);
         out.push(b ? `${id} min=${b.min.map(formatNum).join(',')} max=${b.max.map(formatNum).join(',')}` : `${id} empty`);
       }
       return;
@@ -385,7 +345,7 @@ function runQuery(scene: Scene, q: Query, out: string[], aspect: number, time: n
     case 'diff': {
       const lines = diffNodes(q.from ?? nodes, nodes);
       if (lines.length === 0) out.push('same');
-      else out.push(...lines);
+      else for (const line of lines) out.push(line);
       return;
     }
     case 'help':
@@ -397,8 +357,8 @@ function runQuery(scene: Scene, q: Query, out: string[], aspect: number, time: n
 
 /** Runs a batch of statements against the scene and returns the reply text (spec section 2). */
 export function exec(scene: Scene, input: string, options: ExecOptions = {}): string {
-  const aspect = options.aspect !== undefined && options.aspect > 0 ? options.aspect : 16 / 9;
-  const time = options.time !== undefined && options.time > 0 ? options.time : 0;
+  const aspect = options.aspect !== undefined && Number.isFinite(options.aspect) && options.aspect > 0 ? options.aspect : 16 / 9;
+  const time = options.time !== undefined && Number.isFinite(options.time) && options.time > 0 ? options.time : 0;
   const stmts = input
     .split(/[\n;]/)
     .map((s) => s.trim())
@@ -414,7 +374,11 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
   const history: { line: number; cmd: 'undo' | 'redo'; n: number | undefined }[] = [];
   let lastAdd: string | undefined; // id of the previous `+` line, the source of `+id k=v`
   let lastPlace: Record<string, Raw> = {}; // the placement helpers of that line, which `+id k=v` repeats
-  const failedAdds: string[] = []; // ids whose `+` line failed; a later `no node` for one of them is a consequence and not reported
+  // Only a missing id *after* a failed add is a consequence of that failure.
+  const failedAdds = new Map<string, number>();
+  const noteFailure = (id: string, line: number): void => {
+    failedAdds.set(id, Math.min(line, failedAdds.get(id) ?? Infinity));
+  };
   /** Bad tokens of edit lines whose other props are still checked, so one reply names every problem of the line. */
   const parsed = new Map<number, string>();
 
@@ -462,7 +426,7 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
         }
         if (id !== undefined && id !== '' && !id.includes('=')) {
           if (mine.length === 0) {
-            failedAdds.push(id);
+            noteFailure(id, line);
             lastPlace = {};
           }
           lastAdd = id;
@@ -572,18 +536,25 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
   /** Turns the errors of a failed apply into one problem per line. */
   const fail = (errors: readonly { index: number; msg: string }[]): void => {
     const byLine = new Map<number, { id: string; parts: string[] }[]>();
+    const counts = new Map<number, number>();
+    for (const line of opLine) counts.set(line, (counts.get(line) ?? 0) + 1);
     for (const e of errors) {
       const op = ops[e.index];
       if (!op) continue;
-      const parts = e.msg.split(' | ').filter((m) => !failedAdds.some((id) => m.startsWith(`no node '${id}'`)));
-      // Also when nothing is left to print: the node is missing all the same, for the lines after this one.
-      if (op.op === 'add') failedAdds.push(op.id);
-      if (parts.length === 0) continue;
       const line = opLine[e.index] ?? 1;
-      byLine.set(line, [...(byLine.get(line) ?? []), { id: op.id, parts }]);
+      const parts = e.msg.split(' | ').filter((m) => {
+        const missing = /^no node '([^']+)'/.exec(m)?.[1];
+        return missing === undefined || line <= (failedAdds.get(missing) ?? Infinity);
+      });
+      // Also when nothing is left to print: the node is missing all the same, for the lines after this one.
+      if (op.op === 'add') noteFailure(op.id, line);
+      if (parts.length === 0) continue;
+      const list = byLine.get(line) ?? [];
+      list.push({ id: op.id, parts });
+      byLine.set(line, list);
     }
     for (const [line, list] of byLine) {
-      const count = opLine.filter((l) => l === line).length;
+      const count = counts.get(line)!;
       // What every id of the line reports is printed once; the rest names its id, unless the message does.
       const shared = (list[0]?.parts ?? []).filter((m) => count > 1 && list.length === count && list.every((o) => o.parts.includes(m)));
       const msgs = [...shared];
@@ -591,51 +562,46 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
         for (const m of parts) if (!shared.includes(m)) msgs.push(count > 1 && !m.includes(`'${id}'`) ? `${id}: ${m}` : m);
       }
       const bad = parsed.get(line);
+      parsed.delete(line);
       problems.push({ line, msg: (bad === undefined ? msgs : [bad, ...msgs]).join(' | ') });
     }
   };
 
-  // Queries naming ids are checked against the state after the edits, which exists only once
-  // the edits are applied; so are edits next to lines that did not parse. Both run on a copy.
-  const namesIds = queries.some(({ q }) => 'ids' in q && q.ids.length > 0);
-  let after: Ids | undefined = ops.length === 0 ? scene.nodes : undefined;
-  if (ops.length > 0 && (problems.length > 0 || parsed.size > 0 || namesIds)) {
-    const copy = copyOf(scene.nodes);
-    const r = copy.apply(ops, aspect);
-    if (r.ok) after = copy.nodes;
-    else {
-      fail(r.errors);
-      // No state after the edits: the scene as it was, and what the `+` lines of the batch would add.
+  // Only syntax errors need a throwaway draft. Otherwise apply once: query
+  // errors are soft, so they can be checked directly against the committed map.
+  let tail: string | undefined;
+  let after: Ids = scene.nodes;
+  if (ops.length > 0) {
+    const result = problems.length > 0 || parsed.size > 0
+      ? draftEdits(scene.nodes, ops, aspect)
+      : scene.apply(ops, aspect);
+    if (result.ok) {
+      if ('nodes' in result) after = result.nodes;
+      else {
+        after = scene.nodes;
+        tail = `ok r${result.rev}`;
+      }
+    } else {
+      fail(result.errors);
       after = new Set([...scene.nodes.keys(), ...ops.filter((op) => op.op === 'add').map((op) => op.id)]);
     }
   }
-  for (const [line, msg] of parsed) if (!problems.some((p) => p.line === line && p.msg.startsWith(msg))) problems.push({ line, msg });
+  for (const [line, msg] of parsed) problems.push({ line, msg });
   const copies = ops.filter((op) => op.op === 'add' && op.like !== undefined).map((op) => `${op.id}_`);
   const failed = new Set<Query>();
-  if (after) {
-    for (const { line, q } of queries) {
-      if (!('ids' in q)) continue;
-      for (const id of q.ids) {
-        if (after.has(id) || failedAdds.includes(id)) continue;
-        // A failed batch gives no copies, so an id that may be a child of one is not judged.
-        if (problems.length > 0 && copies.some((c) => id.startsWith(c))) continue;
-        soft.push({ line, msg: noNode(after, id) });
-        failed.add(q);
-      }
+  for (const { line, q } of queries) {
+    if (!('ids' in q)) continue;
+    for (const id of q.ids) {
+      if (after.has(id) || line > (failedAdds.get(id) ?? Infinity)) continue;
+      // A failed batch gives no copies, so an id that may be a child of one is not judged.
+      if (problems.length > 0 && copies.some((c) => id.startsWith(c))) continue;
+      soft.push({ line, msg: noNode(after, id) });
+      failed.add(q);
     }
   }
   if (problems.length > 0) return report([...problems, ...soft]);
 
   const out: string[] = soft.length > 0 ? [report(soft)] : [];
-  let tail: string | undefined;
-  if (ops.length > 0) {
-    const r = scene.apply(ops, aspect);
-    if (!r.ok) {
-      fail(r.errors);
-      return report([...problems, ...soft]);
-    }
-    tail = `ok r${r.rev}`;
-  }
   for (const { q, at } of queries) if (!failed.has(q)) runQuery(scene, q, out, aspect, at ?? 0);
   if (tail !== undefined) out.push(tail);
   return out.join('\n');

@@ -93,6 +93,34 @@ export function isVisible(nodes: Nodes, id: string): boolean {
   return true;
 }
 
+/** Index once when a query or edit needs to walk more than one generation. */
+export function childIndex(nodes: Nodes): Map<string, string[]> {
+  const kids = new Map<string, string[]>();
+  for (const n of nodes.values()) indexChild(kids, n);
+  return kids;
+}
+
+export function indexChild(kids: Map<string, string[]>, node: SceneNode): void {
+  const parent = parentOf(node);
+  if (parent === undefined) return;
+  const list = kids.get(parent);
+  if (list) list.push(node.id);
+  else kids.set(parent, [node.id]);
+}
+
+/** Preorder including the roots. No recursion, even for heavily nested groups. */
+export function descendants(kids: ReadonlyMap<string, string[]>, roots: readonly string[]): Set<string> {
+  const result = new Set<string>();
+  const stack = [...roots].reverse();
+  for (let id = stack.pop(); id !== undefined; id = stack.pop()) {
+    if (result.has(id)) continue;
+    result.add(id);
+    const children = kids.get(id);
+    if (children) for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]!);
+  }
+  return result;
+}
+
 /** Direct children, in insertion order. */
 export function childrenOf(nodes: Nodes, id: string): string[] {
   const out: string[] = [];
@@ -176,32 +204,21 @@ function extend(type: string, m: Mat4, min: number[], max: number[]): void {
   }
 }
 
+/** Bounds from a model matrix that already includes the shape's scale and orientation. */
+export function meshBounds(type: string, model: Mat4): Bounds {
+  const min: [number, number, number] = [Infinity, Infinity, Infinity];
+  const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+  extend(type, model, min, max);
+  return { min, max };
+}
+
 /**
  * World-space box of the meshes among `ids` and, unless `withDescendants` is false, everything
  * below them. Hidden meshes count. No ids means every node.
  */
 export function bounds(nodes: Nodes, ids: readonly string[], withDescendants = true): Bounds | null {
-  const picked = new Set<string>();
-  if (ids.length === 0) {
-    for (const id of nodes.keys()) picked.add(id);
-  } else if (!withDescendants) {
-    for (const id of ids) picked.add(id);
-  } else {
-    const kids = new Map<string, string[]>();
-    for (const node of nodes.values()) {
-      const p = parentOf(node);
-      if (p === undefined) continue;
-      const list = kids.get(p);
-      if (list) list.push(node.id);
-      else kids.set(p, [node.id]);
-    }
-    const stack = ids.filter((id) => nodes.has(id));
-    for (let id = stack.pop(); id !== undefined; id = stack.pop()) {
-      if (picked.has(id)) continue;
-      picked.add(id);
-      stack.push(...(kids.get(id) ?? []));
-    }
-  }
+  const picked = ids.length === 0 ? nodes.keys() :
+    withDescendants ? descendants(childIndex(nodes), ids.filter((id) => nodes.has(id))) : ids;
 
   const min: [number, number, number] = [Infinity, Infinity, Infinity];
   const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];

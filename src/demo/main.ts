@@ -1,4 +1,5 @@
-import { Scene, exec, diffNodes, Renderer } from '../index';
+import { Scene, exec, diffNodes, Renderer, VERSION, type Nodes } from '../index';
+import { recipes } from './examples';
 
 declare global {
   interface Window {
@@ -12,17 +13,6 @@ declare global {
     };
   }
 }
-
-const STARTER = `+floor plane size=14 color=#3a4048 rough=.9
-+tower group pos=-1.6,0,0 rot=0,25,0
-+tower/base box pos.y=.5 color=orange
-+tower/mid box pos=0,1.25,0 size=.7,.5,.7 color=#e8d9b0
-+tower/top sphere pos=0,1.85,0 r=.35 color=red
-+pillar cylinder pos=1.4,1,-.6 r=.4 h=2 color=cyan rough=.3
-+ball sphere pos=.3,.45,1.8 r=.45 color=#8fd18b metal=.6 rough=.25
-+sun light dir=-1,-2,-.6 intensity=1.2
-+cam camera pos=5,3.5,7 target=0,.8,0
-=scene cam=cam`;
 
 function el<T extends HTMLElement>(id: string): T {
   const found = document.getElementById(id);
@@ -46,6 +36,17 @@ const form = el<HTMLFormElement>('entry');
 const input = el<HTMLTextAreaElement>('input');
 
 const scene = new Scene();
+el('version').textContent = VERSION;
+const examples = el<HTMLElement>('examples');
+const undo = el<HTMLButtonElement>('undo');
+const buttons: HTMLButtonElement[] = [];
+// The log keeps old examples. Only a pristine example may run its preset edits.
+interface LoadedExample {
+  id: string;
+  edit?: HTMLButtonElement;
+}
+const loaded = new WeakMap<Nodes, LoadedExample>();
+let activeEdit: HTMLButtonElement | undefined;
 
 // Live mode: `?live=1` mirrors the scene of the MCP server that serves this page,
 // `?live=http://127.0.0.1:4400` that of a server elsewhere. Console input then goes
@@ -101,12 +102,55 @@ function send(source: string): Promise<string> {
  * and added again in one batch, so the nodes also come in the server's order, which decides
  * the active camera and the sun that casts shadows. Lines that do not replay change nothing.
  */
-function mirror(lines: string[]): void {
+function replaceScene(lines: string[]): string {
   const top = [...scene.nodes.values()].filter((n) => n.type !== 'scene' && n.props['parent'] === undefined).map((n) => n.id);
   const ours = scene.nodes.get('scene');
   const reset = ours ? diffNodes(new Map([['scene', ours]]), new Scene().nodes) : [];
   const batch = [...(top.length > 0 ? [`-${top.join(',')}`] : []), ...reset, ...lines];
-  if (batch.length > 0) exec(scene, batch.join('\n'));
+  return batch.length > 0 ? exec(scene, batch.join('\n'), frame()) : '';
+}
+
+/** Replacing an example takes one undo step. Keep large recipes folded in the log. */
+function loadExample(id: string): void {
+  const example = recipes[id]!;
+  const reply = replaceScene([example.source]);
+  if (!reply.startsWith('ok ')) {
+    show(example.title, reply);
+    return;
+  }
+  const entry: LoadedExample = { id };
+  loaded.set(scene.nodes, entry);
+  if (id === 'starter') {
+    updateStatus();
+    show(example.source, reply);
+    return;
+  }
+  const card = document.createElement('div');
+  card.className = 'entry-block recipe';
+  const title = document.createElement('h2');
+  title.textContent = example.title;
+  const note = document.createElement('p');
+  note.textContent = example.note;
+  const detail = document.createElement('details');
+  const summary = document.createElement('summary');
+  summary.textContent = 'Source commands';
+  detail.append(summary);
+  appendLines(detail, example.source.trim(), 'in');
+  const actions = document.createElement('div');
+  actions.className = 'actions';
+  for (const { label, command, edit } of example.actions) {
+    const button = document.createElement('button');
+    button.textContent = label;
+    button.title = command;
+    if (edit) entry.edit = button;
+    button.addEventListener('click', () => run(command));
+    actions.append(button);
+  }
+  card.append(title, note, detail, actions);
+  appendLines(card, reply, 'out');
+  log.append(card);
+  updateStatus();
+  log.scrollTop = log.scrollHeight;
 }
 
 /** The server's revision in live mode, once it has sent one. */
@@ -116,6 +160,19 @@ function updateStatus(): void {
   // `scene` always exists and is not counted, matching `ls`.
   const count = Math.max(0, scene.nodes.size - (scene.nodes.has('scene') ? 1 : 0));
   statusLine.textContent = `r${serverRev ?? scene.rev} · ${count} node${count === 1 ? '' : 's'}`;
+  undo.disabled = !scene.canUndo;
+  const example = loaded.get(scene.nodes);
+  if (example) {
+    // When sharing the demo URL, reopen the last chosen example, including after undo.
+    const url = new URL(location.href);
+    if (example.id === 'starter') url.searchParams.delete('example');
+    else url.searchParams.set('example', example.id);
+    if (url.href !== location.href) history.replaceState(history.state, '', url);
+  }
+  if (activeEdit) activeEdit.disabled = true;
+  activeEdit = example?.edit;
+  if (activeEdit) activeEdit.disabled = false;
+  for (const button of buttons) button.setAttribute('aria-pressed', String(example?.id === button.dataset['example']));
 }
 
 function submit(): void {
@@ -150,7 +207,13 @@ window.four = {
 };
 
 if (live === undefined) {
-  run(STARTER);
+  buttons.push(...examples.querySelectorAll<HTMLButtonElement>('button[data-example]'));
+  examples.hidden = false;
+  undo.hidden = false;
+  undo.addEventListener('click', () => run('undo'));
+  for (const button of buttons) button.addEventListener('click', () => loadExample(button.dataset['example']!));
+  const requested = new URLSearchParams(location.search).get('example') ?? 'starter';
+  loadExample(Object.hasOwn(recipes, requested) ? requested : 'starter');
 } else {
   const events = new EventSource(`${live}/events?aspect=${frame().aspect.toFixed(4)}`);
   // The stream reconnects with the address built at page load, so say the present shape each time it opens.
@@ -161,7 +224,7 @@ if (live === undefined) {
     const msg = JSON.parse(String(e.data)) as { t: number; rev: number; lines: string[] };
     clockOffset = performance.now() / 1000 - msg.t;
     serverRev = msg.rev;
-    mirror(msg.lines);
+    replaceScene(msg.lines);
     updateStatus();
   };
   show('live', `mirroring ${live === '' ? location.origin : live}`);

@@ -433,4 +433,22 @@ describe('live viewer page', () => {
     await vi.waitFor(async () => expect(await shotSize(96, server)).toEqual([96, 32]));
     expect(posts.mock.calls.filter(([url]) => String(url).includes('/frame?'))).toHaveLength(1);
   });
+
+  it('mirrors whole prefabs, generated descendants, edits and undo on a live page', async () => {
+    const replied = await page.exec('+oak group; +oak/log cylinder bottom=0; prefab oak; grid oak 10,10 step=3,3; check collisions');
+    expect(replied).toMatch(/^clear\nok r\d+$/);
+    const generated = await serverIds();
+    expect(generated).toHaveLength(203);
+    await vi.waitFor(() => expect(ids()).toEqual(generated));
+    const props = (id: string) => (page.scene.nodes.get(id) as { props: Record<string, unknown> }).props;
+    expect(props('oak')['prefab']).toBe(true);
+    expect(props('oak_100')['prefab']).toBeUndefined();
+    expect(props('oak_100')['pos']).toEqual([27, 0, 27]);
+    expect(props('oak_100_log')['parent']).toBe('oak_100');
+    await call('=oak_100_log color=blue', server);
+    await vi.waitFor(() => expect(props('oak_100_log')['color']).toBe('#00f'));
+    expect(props('log')['color']).toBeUndefined();
+    await page.exec('undo 2');
+    await vi.waitFor(() => expect(ids()).toEqual(['scene']));
+  });
 });

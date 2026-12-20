@@ -5,72 +5,96 @@ export type Mat4 = Float32Array; // column-major, 16 floats
 
 const DEG = Math.PI / 180;
 
-export function identity(): Mat4 {
-  const m = new Float32Array(16);
-  m[0] = 1;
-  m[5] = 1;
-  m[10] = 1;
-  m[15] = 1;
-  return m;
-}
+export type Matrix = Float32Array | Float64Array;
 
-/** a * b */
-export function multiply(a: Mat4, b: Mat4): Mat4 {
-  const out = new Float32Array(16);
-  for (let c = 0; c < 4; c++) {
-    for (let r = 0; r < 4; r++) {
-      let sum = 0;
-      for (let k = 0; k < 4; k++) sum += a[k * 4 + r]! * b[c * 4 + k]!;
-      out[c * 4 + r] = sum;
-    }
+// GPU buffers use 32-bit elements. Measurements keep the same transforms in
+// double precision so rounding a large translation cannot create penetration.
+export function matrices<T extends Matrix>(ArrayType: new (length: number) => T) {
+  function identity(): T {
+    const m = new ArrayType(16);
+    m[0] = 1;
+    m[5] = 1;
+    m[10] = 1;
+    m[15] = 1;
+    return m;
   }
-  return out;
+
+  /** a * b */
+  function multiply(a: T, b: T): T {
+    const out = new ArrayType(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        let sum = 0;
+        for (let k = 0; k < 4; k++) sum += a[k * 4 + r]! * b[c * 4 + k]!;
+        out[c * 4 + r] = sum;
+      }
+    }
+    return out;
+  }
+
+  /** T * R * S, where R = Rx * Ry * Rz (Euler XYZ, as in three.js). */
+  function compose(pos: Vec3, rotDeg: Vec3, scale: Vec3): T {
+    // Keep an unrotated transform exactly diagonal, including positive zeroes.
+    if (rotDeg[0] === 0 && rotDeg[1] === 0 && rotDeg[2] === 0) {
+      const m = scaling(scale);
+      m.set(pos, 12);
+      return m;
+    }
+    const a = Math.cos(rotDeg[0] * DEG);
+    const b = Math.sin(rotDeg[0] * DEG);
+    const c = Math.cos(rotDeg[1] * DEG);
+    const d = Math.sin(rotDeg[1] * DEG);
+    const e = Math.cos(rotDeg[2] * DEG);
+    const f = Math.sin(rotDeg[2] * DEG);
+    const [sx, sy, sz] = scale;
+    const m = new ArrayType(16);
+    m[0] = c * e * sx;
+    m[1] = (a * f + b * e * d) * sx;
+    m[2] = (b * f - a * e * d) * sx;
+    m[4] = -c * f * sy;
+    m[5] = (a * e - b * f * d) * sy;
+    m[6] = (b * e + a * f * d) * sy;
+    m[8] = d * sz;
+    m[9] = -b * c * sz;
+    m[10] = a * c * sz;
+    m[12] = pos[0];
+    m[13] = pos[1];
+    m[14] = pos[2];
+    m[15] = 1;
+    return m;
+  }
+
+  function scaling(s: Vec3): T {
+    const m = new ArrayType(16);
+    m[0] = s[0];
+    m[5] = s[1];
+    m[10] = s[2];
+    m[15] = 1;
+    return m;
+  }
+
+  return { identity, multiply, compose, scaling };
 }
 
-/** T * R * S, where R = Rx * Ry * Rz (Euler XYZ, as in three.js). */
-export function compose(pos: Vec3, rotDeg: Vec3, scale: Vec3): Mat4 {
-  const a = Math.cos(rotDeg[0] * DEG);
-  const b = Math.sin(rotDeg[0] * DEG);
-  const c = Math.cos(rotDeg[1] * DEG);
-  const d = Math.sin(rotDeg[1] * DEG);
-  const e = Math.cos(rotDeg[2] * DEG);
-  const f = Math.sin(rotDeg[2] * DEG);
-  const [sx, sy, sz] = scale;
-  const m = new Float32Array(16);
-  m[0] = c * e * sx;
-  m[1] = (a * f + b * e * d) * sx;
-  m[2] = (b * f - a * e * d) * sx;
-  m[4] = -c * f * sy;
-  m[5] = (a * e - b * f * d) * sy;
-  m[6] = (b * e + a * f * d) * sy;
-  m[8] = d * sz;
-  m[9] = -b * c * sz;
-  m[10] = a * c * sz;
-  m[12] = pos[0];
-  m[13] = pos[1];
-  m[14] = pos[2];
-  m[15] = 1;
-  return m;
-}
+export const { identity, multiply, compose, scaling } = matrices<Mat4>(Float32Array);
 
-export function scaling(s: Vec3): Mat4 {
-  const m = new Float32Array(16);
-  m[0] = s[0];
-  m[5] = s[1];
-  m[10] = s[2];
-  m[15] = 1;
-  return m;
+/** Vertical half extent one unit in front of the camera. Below minAspect
+ * the frame expands vertically to preserve its horizontal extent. */
+export function halfFrustum(fovYDeg: number, aspect: number, minAspect = 0): number {
+  const half = Math.tan(fovYDeg * Math.PI / 360);
+  return aspect > 0 && aspect < minAspect ? half * (minAspect / aspect) : half;
 }
 
 /** WebGPU clip space: depth 0 at near, 1 at far. The camera looks down -Z. */
-export function perspective(fovYDeg: number, aspect: number, near: number, far: number): Mat4 {
-  const f = 1 / Math.tan((fovYDeg * DEG) / 2);
+export function perspective(fovYDeg: number, aspect: number, near: number, far: number, minAspect = 0): Mat4 {
+  if (!(near > 0 && near < far && Number.isFinite(far))) throw new RangeError('camera needs 0 < near < far');
+  const f = 1 / halfFrustum(fovYDeg, aspect, minAspect);
   const m = new Float32Array(16);
   m[0] = f / aspect;
   m[5] = f;
   m[10] = far / (near - far);
   m[11] = -1;
-  m[14] = (near * far) / (near - far);
+  m[14] = near * (far / (near - far));
   return m;
 }
 
@@ -205,7 +229,7 @@ export function normalMatrix(m: Mat4): Mat4 {
 }
 
 /** Transforms a point (w = 1) and applies the perspective divide when the matrix is projective. */
-export function transformPoint(m: Mat4, p: Vec3): Vec3 {
+export function transformPoint(m: Matrix, p: Vec3): Vec3 {
   const [x, y, z] = p;
   const ox = m[0]! * x + m[4]! * y + m[8]! * z + m[12]!;
   const oy = m[1]! * x + m[5]! * y + m[9]! * z + m[13]!;

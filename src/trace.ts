@@ -114,8 +114,8 @@ export function renderImage(nodes: Nodes, width: number, height: number, samples
     throw new RangeError('image dimensions must be positive integers');
   }
   if (!Number.isFinite(samples)) throw new RangeError('samples must be finite');
-  const cam = activeCamera(nodes);
   const aspect = width / height;
+  const cam = activeCamera(nodes, aspect);
   const sceneProps = resolve(nodes.get('scene') ?? { id: 'scene', type: 'scene', props: {} });
   const ambient = sceneProps['ambient'] as number;
   const bg = colorToSrgb(sceneProps['bg'] as string);

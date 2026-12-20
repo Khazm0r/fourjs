@@ -16,9 +16,15 @@
       </section>
       <aside class="console">
         <header class="console-head">
-          <span class="title">four.js</span>
-          <span class="hint">type <code>help</code> for the grammar</span>
+          <span class="title">four.js <span id="version"></span></span>
+          <a href="?world" style="color:inherit">Highlands ↗</a><span class="hint">type <code>help</code> for the grammar</span>
         </header>
+        <nav class="examples" id="examples" aria-label="Example scenes" hidden>
+          <button type="button" data-example="starter">Starter</button>
+          <button type="button" data-example="bay">Beacon Bay</button>
+          <button type="button" data-example="forest">Forest</button>
+          <button type="button" data-example="checks">Checks</button>
+        </nav>
         <div class="log" id="log" role="log" aria-live="polite"></div>
         <form class="entry" id="entry">
           <textarea
@@ -31,12 +37,13 @@
             placeholder="+crate box pos=0,.5,0 color=brown"
           ></textarea>
           <div class="entry-row">
+            <button type="button" id="undo" title="Undo the last edit or scene switch" hidden>Undo</button>
             <span class="hint">Ctrl+Enter to run</span>
             <button type="submit" id="run">Run</button>
           </div>
         </form>
       </aside>
     </main>
-    <script type="module" src="/src/demo/main.ts"></script>
+    <script type="module" src="/src/demo/start.ts"></script>
   </body>
 </html>

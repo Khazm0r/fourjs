@@ -42,11 +42,22 @@ export interface SceneNode {
 
 export type Nodes = ReadonlyMap<string, SceneNode>;
 
+export type LayoutName = 'grid' | 'repeat' | 'circle' | 'path' | 'scatter';
+
+/** Place a source mesh or group using the same options as the command language. */
+export interface LayoutOp {
+  op: LayoutName;
+  id: string;
+  props: Readonly<Record<string, Raw>>;
+}
+
 export type Op =
   /** Give `type`, or `like`: the id of a node whose type and props are copied before `props` apply. */
   | { op: 'add'; id: string; type?: string; like?: string; props?: Readonly<Record<string, Raw>> }
   | { op: 'set'; id: string; props: Readonly<Record<string, Raw>> }
-  | { op: 'del'; id: string };
+  | { op: 'del'; id: string }
+  | { op: 'prefab'; id: string; like?: string }
+  | LayoutOp;
 
 /** `index` is the position of the failing op in the batch passed to `Scene.apply`. */
 export interface OpError {

@@ -1,23 +1,60 @@
-# four.js
+# four.js 0.2
+
+Open **Highlands** from the editor or visit `/?world` after `npm run dev`.
+Explore 100,000 trees, 24,500 smaller objects and four square kilometres of
+terrain. See the [world mode guide](docs/highlands.md) and [recipe](examples/highlands.four).
+
+![Highlands in the WebGL2 viewer](docs/highlands.png)
 
 four.js is a WebGPU 3D engine written in TypeScript and built to be driven by AI
 agents with few tokens. An agent edits and inspects the scene with short text
 commands instead of JSON or code; defaults are never printed, replies carry only
 what was asked, and every error in a batch is reported at once with a suggested fix.
 
-The project is at an early stage. See [Status](#status).
+Build a forest of 500 editable trees with a single `scatter` command, place
+copies along a path and query which objects overlap, float or hide behind
+others. Start with the [world-building guide](docs/worlds.md).
+
+![Beacon Bay with a lighthouse, cottage, pines, jetty and sailboat](docs/beacon-bay.png)
+
+[Beacon Bay](examples/beacon-bay.four) rendered by the four.js CPU snapshot tool.
 
 ## Run
 
 ```
-npm install
-npm run dev      # demo page: canvas plus a command console
+npm ci
+npm run dev
+npm run build
 npm test
+npm run shot -- examples/beacon-bay.four bay.png 768 0
+npm run bench:worlds   # input tokens for manual copies and generated layouts
 npm run bench:runtime  # CPU rendering, view and command timings
 ```
 
-The demo needs a browser with WebGPU. Without it the console still works, there
-is just no picture.
+Open the address printed by Vite. Choose **Beacon Bay**, **Forest** or **Checks**.
+You can append `?example=bay`, `?example=forest` or `?example=checks` to the
+address. In **Checks**, click **Run checks**, **Repair and check**, then **Undo**.
+The [source scenes](examples) work in the console, the CPU snapshot tool and MCP.
+WebGPU is needed for the live picture. The console and CPU rendering also work without it.
+
+## A first layout
+
+Run this batch in an empty scene. A single **Undo** clears the initial demo.
+
+```four
++tree group
++tree/trunk cylinder r=.14 h=1.6 color=brown bottom=0
++tree/crown cone r=.8 h=2 on=trunk color=green
+grid tree 10,10 step=3,3
++cam camera fit=all
+check collisions
+check floating
+```
+
+The original `tree` counts as the first of 100 trees. A generated child such
+as `tree_23_crown` can be edited independently. To keep the original as a
+template, add `prefab tree` before the grid. This creates `tree_1` through
+`tree_100` and excludes the template from the picture.
 
 ## Language
 
@@ -30,12 +67,18 @@ A batch is a list of lines separated by newlines or `;`.
 | `+id type [key=value ...]` | add a node |
 | `=id[,id...] key=value ...` | set props on one or more nodes |
 | `-id[,id...]` | remove nodes and their descendants |
+| `prefab id` or `prefab name source` | turn a mesh or group into a template or make a detached template |
+| `grid`, `repeat`, `circle`, `path`, `scatter` | place an editable subtree multiple times in one revision |
 | `ls` | all nodes on one line, `id:type` or `id:type@parent` |
 | `get [id ...]` | nodes as replayable edit lines |
-| `bounds [id ...]` | world-space box, descendants included; without ids everything but planes |
+| `bounds [id ...]` | world-space box including descendants, defaulting to solids or planes if no solids exist |
+| `pick u,v`, `view [id ...]` | inspect a point or the camera frame |
+| `check [collisions\|floating\|visibility\|all] [ids]` | report problems for the scene or selected subtrees |
+| `distance a b`, `nearest id [ids] [by=gap]` | compare world-space pivots and visible surfaces |
+| `at 1.5 check collisions` | run a spatial query at a specific second |
 | `diff <rev>` | edit lines that turn revision `<rev>` into the current scene |
 | `rev` | current revision |
-| `help [type]` | grammar summary, or the props of one type with defaults |
+| `help [topic]` | summary, type defaults, layout or query syntax, or `help all` |
 | `undo [n]`, `redo [n]` | history; must be the only line of a batch; `n` beyond the history goes as far as it can |
 
 Node types: `box`, `sphere`, `cylinder`, `plane`, `cone`, `wedge` (a ramp), `prism`
@@ -66,6 +109,8 @@ Placement without arithmetic:
   line gives a position; this also holds under rotated or scaled parents
 - `+ramp wedge size=1,.5,2 rise=-z` chooses the side a ramp is high on, `ridge=x` the axis of a gable
 - `=cam fit=all` moves the camera so everything but planes and invisible meshes fills the frame
+- `=cam minAspect=1.2` preserves the horizontal view on narrow frames. Cameras require
+  `0 < near < far` across stored values and animation ranges.
 - `+tree2 ^tree pos.x=4 scale=1.5` copies a group with its children (`tree_top` becomes `tree2_top`);
   if two of the new ids clash, the error names the nodes to rename
 
@@ -85,8 +130,10 @@ Seeing without an image:
   are `hidden` behind others, `unseen` (in the frame but too small or thin for any ray, a
   plane seen from below, or a mesh the camera is inside of) or `offscreen`
 
-Measured token use against equivalent three.js code is in
-[docs/tokens.md](docs/tokens.md); regenerate it with `npm run bench`.
+For 100 trees, the [layout benchmark](docs/layout-tokens.md) measures 54 input
+tokens with `grid` and 755 with individual copies. The separate
+[three.js comparison](docs/tokens.md) includes the cost of the full language
+reference. Regenerate it with `npm run bench`.
 
 Edits in a batch are atomic: if any edit line fails, nothing changes, and the reply
 holds one `err L<line> ...` line per failing line, its problems joined with ` | `. When a `+`
@@ -210,16 +257,19 @@ Implemented:
 
 - scene model (flat node map, only non-default props stored)
 - command language with atomic batches and collected errors
+- prefabs, repeatable layouts and deterministic scatter
+- checks for collisions, support and visibility, plus distance and nearest queries
 - undo, redo and `diff` between revisions
 - animations as data (`anim` nodes), with queries at a chosen moment
 - MCP server with a live viewer and CPU-rendered snapshots
 - bounds query, `pick` and `view` (ray casting on the CPU, no GPU needed)
 - token comparison against three.js (`npm run bench`)
 - CPU software renderer with the same lighting as the WebGPU one (`renderImage`)
-- basic lit renderer with up to 8 lights and shadows from one sun: not PBR, no textures, no model import
+- basic lit renderer with up to 8 lights and shadows from one sun
+- headless CPU snapshots with `npm run shot -- input.four output.png [width] [seconds]`
 
 Not yet:
 
-- headless rendering
+- textures, imported models and a full physics simulation
 - a token comparison on a larger task set and with other tokenizers; the current
   one covers seven small jobs

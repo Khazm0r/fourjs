@@ -3,7 +3,7 @@
 // sees (`view`) and gets a few tokens of text back instead of a screenshot.
 
 import type { MeshType, Nodes, SceneNode } from './types';
-import { cameraAxes, invert, multiply, transformDir, transformPoint } from './math';
+import { cameraAxes, halfFrustum, invert, multiply, transformDir, transformPoint } from './math';
 import type { Mat4, Vec3 } from './math';
 import { MESH_TYPES } from './schema';
 import { cameraPose } from './frame';
@@ -23,9 +23,9 @@ export interface Camera {
 }
 
 /** The same camera pose and axes as the forward pass. */
-export function activeCamera(nodes: Nodes): Camera {
-  const { eye, target, near, far, fov } = cameraPose(nodes);
-  return { eye, ...cameraAxes(eye, target), half: Math.tan((fov * Math.PI) / 360), near, far };
+export function activeCamera(nodes: Nodes, aspect = 16 / 9): Camera {
+  const { eye, target, near, far, fov, minAspect } = cameraPose(nodes);
+  return { eye, ...cameraAxes(eye, target), half: halfFrustum(fov, aspect, minAspect), near, far };
 }
 
 /** Ray direction through frame point (u, v), both 0..1 from the top left. Its forward component is 1, so t is depth. */
@@ -204,7 +204,7 @@ export interface Hit {
 
 /** What is under frame point (u, v), both 0..1 from the top left. */
 export function pick(nodes: Nodes, aspect: number, u: number, v: number): Hit | null {
-  const cam = activeCamera(nodes);
+  const cam = activeCamera(nodes, aspect);
   const dir = rayDir(cam, aspect, u, v);
   let best = cam.far;
   let id: string | undefined;
@@ -263,7 +263,7 @@ function toCamera(c: Camera, p: Vec3): Vec3 {
 /** Samples the frame with a grid of rays and reports what the camera sees. */
 export function view(nodes: Nodes, aspect: number): View {
   if (!Number.isFinite(aspect) || aspect <= 0) aspect = 16 / 9;
-  const cam = activeCamera(nodes);
+  const cam = activeCamera(nodes, aspect);
   const list = targets(nodes);
   const tree = rayIndex(list);
   const scratch: number[] = [];

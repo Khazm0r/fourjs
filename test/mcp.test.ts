@@ -9,6 +9,8 @@ import { join } from 'node:path';
 import { build } from 'esbuild';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { VERSION, Scene, exec } from '../src';
+import { renderPng } from '../mcp/shot';
 
 let base: string;
 let dir: string | undefined;
@@ -61,9 +63,13 @@ afterAll(async () => {
 
 describe('MCP server', () => {
   it('offers two tools, and `four` carries the grammar', async () => {
+    expect(client.getServerVersion()).toEqual({ name: 'four.js', version: VERSION });
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name)).toEqual(['four', 'shot']);
     expect(tools[0]?.description).toContain('+id type k=v');
+    for (const verb of ['prefab', 'grid', 'repeat', 'circle', 'path', 'scatter', 'check', 'distance', 'nearest']) {
+      expect(tools[0]?.description).toContain(`\n${verb} `);
+    }
   });
 
   it('runs batches and keeps the scene between calls', async () => {
@@ -121,4 +127,47 @@ describe('viewer port', () => {
     expect(r.status).toBe(403);
     expect((await call('ls')).text).toContain('car:group');
   });
+});
+
+describe('saved 0.1 scenes', () => {
+  it('restores a prefab and its animated instances from disk with the same queries and PNGs', async () => {
+    const commands = [
+      '-car,w', '+cam camera pos=0,2,9', '+stone box pos.x=-2 bottom=0',
+      '+lift anim target=stone prop=pos.y from=.5 to=2.5 dur=2',
+      'prefab stone', 'repeat stone 3 step=2', 'at 1 check floating stone_2',
+    ].join('\n');
+    expect(await call(commands)).toEqual({ text: 'floating stone_2 height=1\nok r4', isError: false });
+    const saved = readFileSync(sceneFile, 'utf8');
+    const world = new Scene();
+    expect(exec(world, saved)).toBe('ok r1');
+    expect(exec(world, 'get')).toBe((await call('get')).text);
+    expect((await call('scatter stone 20 area=1 spacing=2')).isError).toBe(true);
+    expect(readFileSync(sceneFile, 'utf8')).toBe(saved);
+    const reopened = new Client({ name: 'restart', version: '0' });
+    const server = new StdioClientTransport({
+      command: process.execPath, args: [join(dir!, 'mcp', 'server.cjs'), '--port', '0', '--file', sceneFile], stderr: 'ignore',
+    });
+    try {
+      await reopened.connect(server);
+      const queries = 'get; at 1 nearest stone_1; at 1 distance stone_1 stone_3; at 1 check floating';
+      expect(text(await reopened.callTool({ name: 'four', arguments: { commands: queries } }))).toBe(exec(world, queries));
+      for (const time of [0, 1]) {
+        const shot = await reopened.callTool({ name: 'shot', arguments: { width: 96, time } });
+        const png = (shot.content as { data: string }[])[0]!.data;
+        expect(png).toBe(renderPng(world.nodes, 96, 54, time).toString('base64'));
+      }
+    } finally {
+      await server.close();
+    }
+  }, 15_000);
+});
+
+it('keeps world recipes separate from the live scene', async () => {
+  const before = await call('rev');
+  const source = '+land terrain steps=8\nscatter oak count=20';
+  expect(await call('world ' + source)).toEqual({text:'ok',isError:false});
+  expect((await call('world check world')).text).toContain('"objects":20');
+  expect((await call('world save')).text).toBe(source);
+  expect(await call('rev')).toEqual(before);
+  expect((await call('world reset')).isError).toBe(false);
 });

@@ -1,4 +1,4 @@
-# four.js spec
+# four.js 0.1 specification
 
 four.js is a WebGPU 3D engine driven by AI agents. The main design goal is that an
 agent spends as few tokens as possible: short text commands instead of JSON or
@@ -23,6 +23,7 @@ Transform props, on box, sphere, cylinder, plane, cone, wedge, prism, group:
 - `scale` vec3 = 1,1,1 (no component may be 0: `scale must not be 0`)
 - `parent` ref = none (any node type except `scene`)
 - `visible` bool = 1 (hides descendants too)
+- `prefab` bool = 0 (template root, omitted together with its descendants from the rendered world)
 
 Material props, on box, sphere, cylinder, plane, cone, wedge, prism:
 - `color` color = #ccc
@@ -46,6 +47,7 @@ Per type:
   `shadow=1` casts shadows; other suns and point lights do not. The built-in sun does.
   A scene holds at most 8 light nodes; a ninth is the error `at most 8 lights`.
 - `camera`: `pos` vec3 = 4,3,6, `target` vec3 = 0,0,0, `fov` num = 50 (1..179, vertical),
+  `minAspect` num = 0 (0..100, preserve horizontal coverage on narrower frames),
   `near` num = .1 (> 0), `far` num = 1000 (> 0), `parent` ref
 - `anim`: drives one number of another node over time. `target` ref = none (a mesh, group,
   light or camera: `target must be a mesh, group, light or camera, 'm' is an anim`), `prop` path = none
@@ -56,7 +58,7 @@ Per type:
   `dur` num = 1 (> 0, seconds for one pass), `delay` num = 0 (>= 0), `loop` enum
   repeat|once|pingpong = repeat, `ease` enum linear|in|out|inout = linear.
   The stored scene never changes: `get`, `ls` and `diff` show it as written. The renderer,
-  `bounds`, `pick`, `view` and snapshots show the scene at second 0 unless a moment is given; the
+  spatial queries and CPU snapshots show the scene at second 0 unless a moment is given. The
   live renderer shows it at the host's clock. Before `delay`
   has passed the target keeps its stored value. An anim whose target is removed is inert.
 - `scene`: `bg` color = #1a1d23, `ambient` num = .25 (>= 0), `cam` ref to a camera = none
@@ -64,6 +66,12 @@ Per type:
 Active camera: `scene.cam`, else the first camera node in insertion order, else a
 built-in camera with the camera defaults. With no visible light in the scene the
 renderer uses one built-in sun with the light defaults.
+
+Cameras inside templates are skipped. The largest stored or animated `near` must
+be less than the smallest stored or animated `far`. The engine validates both at
+commit, including the endpoints of delayed tracks. A frame narrower than
+`minAspect` scales its vertical half extent by `minAspect / aspect`. The WebGPU
+renderer, CPU renderer, `fit` and camera queries share this rule.
 
 ### Input-only helpers
 
@@ -144,21 +152,51 @@ Edits:
                                Naming a node that an earlier id or line of the batch already removed (such as a
                                descendant) is not an error.
 
-Queries (never change the scene):
+### Templates and layouts
+
+`prefab id` sets `prefab=1` on a mesh or group. `prefab name source` snapshots
+a detached subtree with that flag. `+id ^name` copies the subtree and removes
+the new root's template flag before overrides. Existing copies stay independent.
+
+```text
+grid id columns,rows [step=dx,dz]
+repeat id count=n [step=x,y,z]
+circle id count=n radius=r [center=x,z] [start=degrees] [face=none|in|out]
+path id points=x,z|x,z|... [count=n | spacing=d] [face=none|forward]
+scatter id count=n area=w,d [center=x,z] [seed=1] [spacing=0] [yaw=0] [scale=min..max] [palette=red,green] [part=child]
+```
+
+All five accept `prefix=id` and `parent=id|none`. They place an existing mesh
+or group in local coordinates. The first placement reuses a regular source,
+then `id_1`, `id_2` and so on are new subtrees. For a template or an explicit
+prefix or parent, every placement is new, starting at suffix `_1`. The scene
+keeps expanded nodes and tracks. One command accepts 1 to 10,000 placements,
+with at most 100,000 nodes generated through layouts per batch.
+See [Building and inspecting worlds](worlds.md) for all defaults, shorthand
+forms, sampling rules, diagnostics and runnable examples.
+
+### Queries
 - `ls`               one line: `id:type` per node, `id:type@parent` for children. `scene` is not listed.
 - `get [id ...]`     nodes as replayable edit lines; all nodes when no id is given
 - `bounds [id ...]`  world-space box of each id including descendants; without ids every mesh
                      except planes, wherever they are in the tree (all meshes if there are only
                      planes). The box is exact for every shape under any rotation.
+                     Template subtrees count only when named explicitly.
 - `pick u,v`         the node under a point of the frame; `u`,`v` are 0..1 from the top left
 - `view [id ...]`    what the active camera sees, sampled with a grid of rays; with ids only
                      those nodes and what is below them, without the `bg` line
-- `at <seconds|now> bounds|pick|view ...`  run that query at a chosen second, or at the host's
+- `check [collisions|floating|visibility|all] [ids] [ground=0 tolerance=.0001 limit=50]`
+                     report problems involving the specified subtrees or the entire scene.
+                     The issue limit accepts integers from 1 through 10,000.
+- `distance a b`     measure world pivots and closest visible geometry including children
+- `nearest id [ids] [by=pivot|gap]` compare candidates, defaulting to visible solids
+                     outside the source hierarchy
+- `at <seconds|now> bounds|pick|view|check|distance|nearest ...`  run that query at a chosen second, or at the host's
                      clock with `now`. Without `at` these queries look at second 0, so they repeat.
 - `diff <rev>`       edit lines that turn revision `<rev>` into the current scene
 - `rev`              current revision
-- `help [type|all]`  grammar summary, the props of one type with defaults, or with `all` both
-                     for every type in one reply
+- `help [topic|all]`  grammar summary, type defaults, layout or diagnostic syntax, or
+                     the complete reference in one reply
 
 History (must be the only line of a batch):
 - `undo [n]`, `redo [n]`. A count larger than the history moves as far as possible.
@@ -176,8 +214,8 @@ History (must be the only line of a batch):
 - When a `+` line fails for any reason, later `no node '<that id>'` problems of the batch (in
   edits and queries, also for nodes whose `+` line failed only because of it) are not printed;
   the other problems of those lines are.
-- Unknown ids in query lines are reported also when an edit of the batch fails; they are then
-  checked against the scene before the batch plus the ids the batch's `+` lines add.
+- On a failed edit, query ids are checked against the original scene and named
+  additions. Possible generated descendants are left out of missing-id reports.
 - A batch with at least one edit creates exactly one new revision.
 - Queries in a batch see the scene after all edits of that batch.
 - Revisions identify states. A new scene is `r0`. `undo` returns to the earlier
@@ -206,6 +244,12 @@ Query output formats:
   (a new scene, or `get scene` without scene props).
 - `bounds a` -> `a min=x,y,z max=x,y,z` (always three components, never collapsed).
   A node with no geometry below it prints `a empty`. Without ids the label is `scene`.
+- `check` returns `clear` or findings such as `collision a b`, `floating a height=.3`,
+  `hidden a behind=b`, `invisible a`, `offscreen a` or `unseen a`. The final line
+  `... more (filter ids or raise limit)` indicates additional findings.
+- `distance a b` returns `distance a b d=3 gap=2`. `nearest a` uses the same
+  format with the `nearest` verb, or `none`. The gap is omitted when geometry
+  is unavailable. Distances are in metres.
 - `diff 3` -> surviving children of removed parents are detached first with
   `=id parent=none` to preserve their insertion order. Then come `-id` lines,
   `+id ...` lines and `=id key=value` lines holding only
@@ -277,7 +321,8 @@ export function identity(): Mat4;
 export function multiply(a: Mat4, b: Mat4): Mat4;                    // a * b
 export function compose(pos: Vec3, rotDeg: Vec3, scale: Vec3): Mat4; // T * R(XYZ) * S
 export function scaling(s: Vec3): Mat4;
-export function perspective(fovYDeg: number, aspect: number, near: number, far: number): Mat4; // WebGPU depth 0..1, looks down -Z
+export function perspective(fovYDeg: number, aspect: number, near: number, far: number, minAspect?: number): Mat4;
+export function halfFrustum(fovYDeg: number, aspect: number, minAspect?: number): number;
 export function cameraAxes(eye: Vec3, target: Vec3): { x: Vec3; y: Vec3; z: Vec3 }; // right, up, backward: the one camera basis, used by lookAt, look.ts and fit
 export function lookAt(eye: Vec3, target: Vec3): Mat4;               // view matrix, up = +Y, safe when looking along Y
 export function isMirrored(m: Mat4): boolean;                        // negative determinant of the upper 3x3
@@ -323,13 +368,39 @@ the literal `none` is handled by the scene, not by `coerce`. `PropSpec` has the 
 ```ts
 export function shapeScale(node: SceneNode): Vec3;   // scale that turns the unit geometry into this mesh: box size; sphere r,r,r; cylinder r,h,r; plane size.x,1,size.y
 export function worldMatrix(nodes: Nodes, id: string): Mat4;   // parent chain of compose(pos, rot, scale); lights and cameras contribute identity, `scene` too
-export function isVisible(nodes: Nodes, id: string): boolean;  // node and all ancestors visible
-export function bounds(nodes: Nodes, ids: readonly string[], withDescendants?: boolean): Bounds | null;  // exact union over ids and (unless withDescendants is false) their descendants, mesh nodes only, hidden ones included; [] means every node
+export function isVisible(nodes: Nodes, id: string): boolean;  // visible chain outside templates
+export function isPrefab(nodes: Nodes, id: string): boolean;   // template root or descendant
+export function bounds(nodes: Nodes, ids: readonly string[], withDescendants?: boolean): Bounds | null;
 export function childrenOf(nodes: Nodes, id: string): string[];
 export function shapeMatrix(node: SceneNode): Mat4;  // scaling(shapeScale), with the turn a wedge's rise or a prism's ridge asks for
-export function solidIds(nodes: Nodes): string[];    // every mesh that is not a plane
+export function solidIds(nodes: Nodes): string[];    // solids outside templates
 export function unitHalf(node: SceneNode): Vec3;     // half extents of the unit geometry
 ```
+
+`bounds(nodes, [])` includes all meshes outside templates, including planes
+and hidden meshes. The command `bounds` first selects solids when available.
+World measurements use double precision through the parent chain. GPU data
+and the public `worldMatrix` and `shapeMatrix` functions keep 32-bit matrices.
+
+### `src/layout.ts`, `src/spatial.ts` and `src/convex.ts`
+
+`placements` plans the layout before the transaction copies subtrees.
+`LayoutOp` carries `op`, `id` and `props`. The `prefab` operation carries
+`id` and an optional `like` source. Both are part of `Op`.
+
+```ts
+export function checkScene(nodes: Nodes, kind?: CheckKind, options?: CheckOptions): { issues: Issue[]; truncated: boolean };
+export function distanceBetween(nodes: Nodes, from: string, to: string): Measurement;
+export function nearest(nodes: Nodes, from: string, candidates?: readonly string[], by?: 'pivot' | 'gap'): Measurement | null;
+```
+
+These functions inspect the supplied pose. `checkScene` uses a hierarchy of
+bounding boxes to find candidate pairs. Downward searches discard objects
+below a closer support as soon as they find it. Convex support mappings and
+GJK distance handle rotations, mirrored transforms and curved surfaces.
+Collision tests exclude mere contact. Support checks measure downward
+clearance to the first shape or the fallback ground. Planes support other
+shapes without colliding. Visibility uses `view` plus explicit visibility flags.
 
 ### `src/scene.ts`
 
@@ -338,7 +409,8 @@ export class Scene {
   constructor();
   readonly nodes: Nodes;                       // current state (getter)
   readonly rev: number;                        // getter, starts at 0
-  apply(ops: readonly Op[]): ApplyResult;      // atomic; an empty batch returns ok with the current rev and no new revision
+  readonly canUndo: boolean;
+  apply(ops: readonly Op[], aspect?: number): ApplyResult;  // an empty batch leaves the revision unchanged
   undo(n?: number): ApplyResult;               // errors use index 0; n beyond the history moves as far as possible
   redo(n?: number): ApplyResult;
   at(rev: number): Nodes | undefined;          // state of a known revision
@@ -355,9 +427,10 @@ collects one `OpError` per failing op (later ops are still checked against the d
 export function exec(scene: Scene, input: string, options?: { aspect?: number; time?: number }): string;   // implements section 2 exactly
 export function diffNodes(from: Nodes, to: Nodes): string[]; // lines for `diff`
 export function dump(nodes: Nodes, ids?: readonly string[]): string[]; // lines for `get`
+export function reference(): string;  // help all, also included in the MCP tool description
 ```
 
-### `src/frame.ts` and `src/ray-index.ts`
+### `src/frame.ts`, `src/bounds-index.ts` and `src/ray-index.ts`
 
 Both renderers use `cameraPose` and `lights` to resolve parent transforms, defaults,
 intensities and the shadow source. The CPU paths for `view` and `renderImage` use a
@@ -368,7 +441,7 @@ target order breaks ties. The single-ray `pick` query scans the targets directly
 ### `src/look.ts`
 
 ```ts
-export function activeCamera(nodes: Nodes): Camera;                               // the camera the renderer uses
+export function activeCamera(nodes: Nodes, aspect?: number): Camera;    // default aspect 16/9
 export function pick(nodes: Nodes, aspect: number, u: number, v: number): Hit | null;
 export function view(nodes: Nodes, aspect: number): View;
 ```
@@ -425,10 +498,15 @@ Changing the stored scene or animating a mesh or group refreshes the instance da
 
 ### `src/index.ts`
 
-Re-exports `Scene`, `exec`, `Renderer`, the query functions (with `shapeMatrix`, `solidIds` and
-`unitHalf`), `cameraAxes` and `isMirrored` from `math.ts`, and the shared types.
+Re-exports `VERSION`, `Scene`, `exec`, `Renderer`, the query functions including
+`checkScene`, `distanceBetween` and `nearest`, `cameraAxes` and `isMirrored`,
+animation and CPU rendering functions, `reference` and the shared types.
 
 ### `mcp/server.ts`
+
+`four` exposes the full command reference. `shot` and `npm run shot` share
+`mcp/shot.ts` to render a PNG from the animated pose, defaulting to second 0.
+The package, library, demo and server share the version in `package.json`.
 
 The viewer port answers `GET /events?aspect=<n>` (scene stream), `POST /exec?aspect=<n>` (a
 batch from the viewer's console), `POST /frame?aspect=<n>` (the viewer's canvas shape, sent

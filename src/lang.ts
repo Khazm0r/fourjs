@@ -1,26 +1,29 @@
 // The four.js command language (spec section 2): parse a batch, apply it atomically, print terse replies.
 
-import type { Nodes, NodeType, Op, PropSpec, Raw, SceneNode } from './types';
+import type { LayoutName, Nodes, NodeType, Op, PropSpec, Raw, SceneNode } from './types';
+import { LAYOUTS, MAX_PLACEMENTS } from './layout';
 import { draftEdits, type Scene } from './scene';
 import { MESH_TYPES, TYPES, TYPE_NOTES, formatDefault, formatNum, formatValue, suggest } from './schema';
 import { bounds, childIndex, descendants, solidIds } from './query';
 import { pick, view } from './look';
 import { animate } from './anim';
+import { checkScene, distanceBetween, nearest, type CheckKind, type CheckOptions, type Measurement } from './spatial';
 
 export interface ExecOptions {
-  /** Width / height of the frame, used by `pick` and `view`. Default 16:9. */
+  /** Width / height for fitting cameras, picking, viewing and visibility checks. Default 16:9. */
   aspect?: number;
   /**
-   * The host's clock in seconds. `bounds`, `pick` and `view` look at second 0 unless told
+   * The host's clock in seconds. Spatial queries look at second 0 unless told
    * otherwise, so two calls give the same answer; `at now ...` looks at this moment.
    */
   time?: number;
 }
 
 /** Lines that only read. A mistake in one of them is reported without discarding the batch's edits. */
-const QUERIES: readonly string[] = ['ls', 'get', 'bounds', 'pick', 'view', 'at', 'at!', 'diff', 'rev', 'help'];
+const TIMED = ['bounds', 'pick', 'view', 'check', 'distance', 'nearest'];
+const QUERIES: readonly string[] = ['ls', 'get', ...TIMED, 'at', 'at!', 'diff', 'rev', 'help'];
 
-const COMMANDS = ['ls', 'get', 'bounds', 'pick', 'view', 'at', 'diff', 'rev', 'help', 'undo', 'redo'] as const;
+const COMMANDS = [...QUERIES.filter((s) => s !== 'at!'), 'undo', 'redo', 'prefab', ...LAYOUTS];
 
 type Query =
   | { cmd: 'ls' }
@@ -29,8 +32,11 @@ type Query =
   | { cmd: 'pick'; u: number; v: number }
   | { cmd: 'get'; ids: string[] }
   | { cmd: 'bounds'; ids: string[] }
+  | { cmd: 'check'; kind: CheckKind; ids: string[]; options: CheckOptions }
+  | { cmd: 'distance'; ids: string[] }
+  | { cmd: 'nearest'; ids: string[]; by: 'pivot' | 'gap' }
   | { cmd: 'diff'; rev: number; from?: Nodes }
-  | { cmd: 'help'; type?: NodeType; all?: boolean };
+  | { cmd: 'help'; type?: NodeType; topic?: string; all?: boolean };
 
 interface Problem {
   line: number;
@@ -211,6 +217,35 @@ function splitIds(tokens: readonly string[]): string[] {
   return [...ids];
 }
 
+const HELP: Readonly<Record<string, string>> = {
+  prefab: 'prefab id hides a mesh/group as a template. prefab name source makes a detached template. +id ^name creates an independent copy.',
+  grid: 'grid id columns,rows [step=dx,dz]  X first, default step=1,1',
+  repeat: 'repeat id count=n [step=x,y,z]  offsets from source, also x,z or x alone, default 1,0,0',
+  circle: 'circle id count=n radius=r [center=x,z start=degrees face=in|out|none]  from +X towards +Z',
+  scatter: 'scatter id count=n area=w,d [spacing=0 seed=1 center=x,z yaw=0 scale=min..max palette=red,green part=child]  minimum XZ pivot gap, yaw variation in degrees 0..360',
+  path: 'path id points=x,z|x,z|... [count=n or spacing=d] [face=forward]  x,y,z also works. Default one per point. Count spans both ends.',
+  check: 'check [collisions|floating|visibility|all] [ids] [ground=0 tolerance=.0001 limit=50]  visible solids, contacts allowed. Height above supports or ground. Visibility names occluders. clear if none.',
+  distance: 'distance a b  d=world pivot distance, gap=closest visible surfaces of both subtrees in metres',
+  nearest: 'nearest id [candidates] [by=pivot|gap]  defaults to visible solids outside the source hierarchy, excluding planes',
+};
+
+function layoutOp(cmd: LayoutName, args: string[], errors: string[]): Op | undefined {
+  const [id, ...rest] = args;
+  if (!id || id.includes('=')) {
+    errors.push(`expected ${cmd} id ...`);
+    return;
+  }
+  const positional = rest.filter((v) => !v.includes('='));
+  const props = parseProps(rest.filter((v) => v.includes('=')), errors);
+  if (positional.length) {
+    const key = cmd === 'path' ? 'points' : 'count';
+    if (key in props) errors.push(`duplicate ${key}`);
+    if (key === 'count' && positional.length > 1) errors.push(`unexpected '${positional[1]}'`);
+    props[key] = positional.join('|');
+  }
+  return { op: cmd, id, props };
+}
+
 /** One `err` line per problem, by statement; a problem that repeats on its line is printed once. */
 function report(problems: Problem[]): string {
   const lines = problems
@@ -228,25 +263,28 @@ const PLACED_BY: Readonly<Record<string, readonly string[]>> = {
 };
 const POS_KEYS: readonly string[] = ['pos', 'pos.x', 'pos.y', 'pos.z'];
 
-function helpText(): string {
+function helpText(full = false): string {
+  const layouts = `Local placements, max ${MAX_PLACEMENTS}. Source counts first, then id_1, id_2... With prefab, prefix=id or parent=id|none all are new, starting at _1.`;
   return [
-    '+id type k=v ..  add; +par/id = child of par; +id ^src k=v copies src; +id k=v copies the previous + line',
-    '=id,id2 k=v ..   set',
-    '-id,id2          remove, descendants too',
-    'ls | get [id ..] | bounds [id ..] (no id: all but planes) | diff <rev> | rev | help [type|all]',
-    'pick u,v  node under a frame point, 0..1 from top left | view [id ..]  what the camera sees: id cover% x=from:to y=from:to [vis=%], hidden a<b = a is behind b, unseen = in frame but no ray hits it',
-    'undo [n] | redo [n]  only line of a batch',
-    'motion: +spin anim target=id prop=rot.y to=360 dur=4 drives one number over time; queries look at second 0, at 1.5 view|pick|bounds at that second, at now .. at the live moment',
-    'lines split on newline or ; edits of a batch are atomic: ok r<rev>, or err L<n> msg per problem and nothing changes; a bad query line only fails itself',
-    'place: xz=x,z position without height; bottom=y rests a mesh on height y; on=id on top of id, centred on it unless a position is given; =cam fit=all|id frames it; +b ^a copies a with its children as b_child',
-    'values: num 2 -.5; vec 1,2,3 or 2 for all, pos.y=2; color #rgb #rrggbb or name; bool 1 0; ref id or none',
-    `types: ${Object.keys(TYPES).join(' ')} (scene: set only)`,
-    `every mesh (${MESH_TYPES.join(' ')}) has: ${SHARED.map((k) => `${k}=${formatDefault(specsOf('box')[k] as PropSpec)}`).join(' ')}; help <type> lists the rest`,
+    '+id type k=v .. add | +par/id child | +id ^src copy subtree as id, id_child... | +id k=v copy previous +',
+    '=id,id2 k=v .. set | -id,id2 remove subtrees | undo [n] or redo [n] alone',
+    'Split lines by newline or ; Atomic edits reply ok r<rev> or err L<n> msg. Query errors only fail that query.',
+    'ls | get [ids] | bounds [ids] (default solids, else planes) | diff <rev> | rev | help [type|command|all]',
+    'pick u,v (0..1 from top left) | view [ids] reports frame coverage, x/y ranges, hidden a<b (behind b), unseen (no ray hit), offscreen',
+    'at <seconds|now> bounds|pick|view|check|distance|nearest .. (default 0) | +spin anim target=id prop=rot.y to=360 dur=4',
+    'xz=x,z keeps height | bottom=y rests on y | on=id rests on top, centred unless positioned | =cam fit=all|id',
+    layouts,
+    ...(full ? Object.values(HELP) : [
+      'grid repeat circle path scatter prefab | check collisions|floating|visibility | distance a b | nearest id [by=gap]',
+      `types ${Object.keys(TYPES).join(' ')} (scene set only)`,
+    ]),
+    'num -.5 | vec 1,2,3 or 2 for all, pos.y=2 | color #rgb #rrggbb or name | bool 1 0 | ref id or none',
+    `meshes (${MESH_TYPES.join(' ')}) share ${SHARED.map((k) => `${k}=${formatDefault(specsOf('box')[k] as PropSpec)}`).join(' ')}`,
   ].join('\n');
 }
 
 /** Props every mesh has. `help` prints them once, so `help <mesh type>` can leave them out. */
-const SHARED = ['pos', 'rot', 'scale', 'parent', 'visible', 'color', 'metal', 'rough'];
+const SHARED = ['pos', 'rot', 'scale', 'parent', 'visible', 'prefab', 'color', 'metal', 'rough'];
 const isMeshType = (type: NodeType): boolean => (MESH_TYPES as readonly string[]).includes(type);
 
 function helpType(type: NodeType): string {
@@ -269,7 +307,13 @@ const pct = (f: number): string => (f > 0 && f < 0.005 ? '<1%' : `${Math.round(f
 
 /** Everything an agent needs to write for four.js: the summary and every type's own props. */
 export function reference(): string {
-  return [helpText(), ...(Object.keys(TYPES) as NodeType[]).map(helpType)].join('\n');
+  return [helpText(true), ...(Object.keys(TYPES) as NodeType[]).map(helpType)].join('\n');
+}
+
+function measured(cmd: string, m: Measurement | null): string {
+  if (!m) return 'none';
+  const gap = m.gap === undefined ? '' : ` gap=${formatNum(m.gap)}`;
+  return `${cmd} ${m.from} ${m.to} d=${formatNum(m.distance)}${gap}`;
 }
 
 function runQuery(scene: Scene, q: Query, out: string[], aspect: number, time: number): void {
@@ -278,6 +322,25 @@ function runQuery(scene: Scene, q: Query, out: string[], aspect: number, time: n
   let posed: Nodes | undefined;
   const moving = (): Nodes => (posed ??= animate(nodes, time));
   switch (q.cmd) {
+    case 'distance':
+      out.push(measured(q.cmd, distanceBetween(moving(), q.ids[0]!, q.ids[1]!)));
+      return;
+    case 'nearest':
+      out.push(measured(q.cmd, nearest(moving(), q.ids[0]!, q.ids.slice(1), q.by)));
+      return;
+    case 'check': {
+      const result = checkScene(moving(), q.kind, { ...q.options, ids: q.ids, aspect });
+      for (const issue of result.issues) {
+        let line = `${issue.kind} ${issue.id}`;
+        if (issue.kind === 'collision') line += ` ${issue.other}`;
+        if (issue.kind === 'floating') line += ` height=${formatNum(issue.height)}`;
+        if (issue.kind === 'hidden' && issue.behind) line += ` behind=${issue.behind}`;
+        out.push(line);
+      }
+      if (result.issues.length === 0) out.push('clear');
+      if (result.truncated) out.push('... more (filter ids or raise limit)');
+      return;
+    }
     case 'ls': {
       const items: string[] = [];
       for (const n of nodes.values()) {
@@ -333,7 +396,7 @@ function runQuery(scene: Scene, q: Query, out: string[], aspect: number, time: n
       return;
     }
     case 'bounds': {
-      const kids = q.ids.some((id) => id !== 'scene') ? childIndex(nodes) : undefined;
+      const kids = q.ids.some((id) => id !== 'scene') ? childIndex(nodes, { skipTemplates: true }) : undefined;
       for (const id of q.ids.length > 0 ? q.ids : ['scene']) {
         // Without ids: everything but planes, as for a camera `fit=all`, so a wide ground does not hide the rest.
         const ids = id === 'scene' ? solidIds(nodes) : [...descendants(kids!, [id])];
@@ -350,13 +413,16 @@ function runQuery(scene: Scene, q: Query, out: string[], aspect: number, time: n
     }
     case 'help':
       if (q.all) out.push(reference());
+      else if (q.topic !== undefined) out.push(HELP[q.topic]!);
       else out.push(q.type === undefined ? helpText() : helpType(q.type));
       return;
   }
 }
 
 /** Runs a batch of statements against the scene and returns the reply text (spec section 2). */
-export function exec(scene: Scene, input: string, options: ExecOptions = {}): string {
+import { World } from './world';
+export function exec(scene: Scene | World, input: string, options: ExecOptions = {}): string {
+  if (scene instanceof World) return scene.exec(input);
   const aspect = options.aspect !== undefined && Number.isFinite(options.aspect) && options.aspect > 0 ? options.aspect : 16 / 9;
   const time = options.time !== undefined && Number.isFinite(options.time) && options.time > 0 ? options.time : 0;
   const stmts = input
@@ -457,7 +523,7 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
       if (tokens[0] === 'at') {
         const t = tokens[1] === 'now' ? time : Number(tokens[1]);
         const sub = tokens[2] ?? '';
-        if (tokens[1] === undefined || !Number.isFinite(t) || t < 0 || !['bounds', 'pick', 'view'].includes(sub)) {
+        if (tokens[1] === undefined || !Number.isFinite(t) || t < 0 || !TIMED.includes(sub)) {
           tokens = ['at!'];
         } else {
           at = t;
@@ -471,8 +537,41 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
       isQuery = QUERIES.includes(cmd);
       switch (cmd) {
         case 'at!':
-          errs.push('expected at <seconds|now> bounds|pick|view ..');
+          errs.push(`expected at <seconds|now> ${TIMED.join('|')} ..`);
           break;
+        case 'check': {
+          const kind = arg && !arg.includes('=') ? args.shift()! : 'all';
+          if (!['collisions', 'floating', 'visibility', 'all'].includes(kind)) {
+            errs.push('expected check collisions|floating|visibility|all [ids]');
+            break;
+          }
+          const props = parseProps(args.filter((t) => t.includes('=')), errs);
+          const ids = splitIds(args.filter((t) => !t.includes('=')));
+          const options: CheckOptions = {};
+          for (const [k, v] of Object.entries(props)) {
+            if (k === 'ground' || k === 'tolerance' || k === 'limit') options[k] = Number(v);
+            else errs.push(`unknown check option '${k}'`);
+          }
+          if (!errs.length) queries.push({ line, q: { cmd, kind: kind as CheckKind, ids, options } });
+          break;
+        }
+        case 'distance': {
+          const ids = args.flatMap((t) => t.split(','));
+          if (ids.length !== 2 || ids.some((id) => !id || id.includes('='))) errs.push('expected distance a b');
+          else queries.push({ line, q: { cmd, ids } });
+          break;
+        }
+        case 'nearest': {
+          // Keep the source separate from the candidate set. In particular,
+          // "nearest a a" has one excluded candidate and must answer "none".
+          const ids = args.filter((t) => !t.includes('=')).flatMap((t) => t.split(',')).filter(Boolean);
+          const props = parseProps(args.filter((t) => t.includes('=')), errs);
+          const by = props['by'] ?? 'pivot';
+          if (!ids.length || (by !== 'pivot' && by !== 'gap') || Object.keys(props).some((k) => k !== 'by')) {
+            errs.push('expected nearest id [candidates] [by=pivot|gap]');
+          } else if (!errs.length) queries.push({ line, q: { cmd, ids, by } });
+          break;
+        }
         case 'pick': {
           const m = arg === undefined || args.length > 1 ? null : /^([\d.]+),([\d.]+)$/.exec(arg);
           const u = m ? Number(m[1]) : NaN;
@@ -508,9 +607,19 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
         case 'help':
           if (arg === undefined) queries.push({ line, q: { cmd } });
           else if (arg === 'all') queries.push({ line, q: { cmd, all: true } });
+          else if (Object.hasOwn(HELP, arg)) queries.push({ line, q: { cmd, topic: arg } });
           else if (isType(arg)) queries.push({ line, q: { cmd, type: arg } });
           else errs.push(`unknown type '${arg}'${hint(arg, Object.keys(TYPES))}`);
           break;
+        case 'prefab': {
+          const source = args[1]?.replace(/^\^/, '');
+          if (!arg || arg.includes('=') || args.length > 2 || source === '') errs.push('expected prefab id or prefab name source');
+          else {
+            ops.push({ op: 'prefab', id: arg, like: source });
+            opLine.push(line);
+          }
+          break;
+        }
         case 'undo':
         case 'redo': {
           if (stmts.length > 1) errs.push(`${cmd} must be the only line`);
@@ -519,7 +628,13 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
           break;
         }
         default:
-          errs.push(`unknown command '${cmd}'${hint(cmd, COMMANDS)}`);
+          if ((LAYOUTS as readonly string[]).includes(cmd)) {
+            const op = layoutOp(cmd as LayoutName, args, errs);
+            if (op) {
+              ops.push(op);
+              opLine.push(line);
+            }
+          } else errs.push(`unknown command '${cmd}'${hint(cmd, COMMANDS)}`);
       }
       const last = queries[queries.length - 1];
       if (at !== undefined && last && queries.length > before) last.at = at;
@@ -547,7 +662,7 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
         return missing === undefined || line <= (failedAdds.get(missing) ?? Infinity);
       });
       // Also when nothing is left to print: the node is missing all the same, for the lines after this one.
-      if (op.op === 'add') noteFailure(op.id, line);
+      if (op.op === 'add' || (op.op === 'prefab' && op.like !== undefined)) noteFailure(op.id, line);
       if (parts.length === 0) continue;
       const list = byLine.get(line) ?? [];
       list.push({ id: op.id, parts });
@@ -583,11 +698,20 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
       }
     } else {
       fail(result.errors);
-      after = new Set([...scene.nodes.keys(), ...ops.filter((op) => op.op === 'add').map((op) => op.id)]);
+      const added = ops.filter((op) => op.op === 'add' || (op.op === 'prefab' && op.like !== undefined));
+      after = new Set([...scene.nodes.keys(), ...added.map((op) => op.id)]);
     }
   }
   for (const [line, msg] of parsed) problems.push({ line, msg });
-  const copies = ops.filter((op) => op.op === 'add' && op.like !== undefined).map((op) => `${op.id}_`);
+  const copies: string[] = [];
+  if (problems.length) {
+    for (const op of ops) {
+      if (op.op === 'set' || op.op === 'del') continue;
+      if (op.op === 'add' || op.op === 'prefab') {
+        if (op.like !== undefined) copies.push(`${op.id}_`);
+      } else copies.push(`${op.props['prefix'] ?? op.id}_`);
+    }
+  }
   const failed = new Set<Query>();
   for (const { line, q } of queries) {
     if (!('ids' in q)) continue;
@@ -601,8 +725,17 @@ export function exec(scene: Scene, input: string, options: ExecOptions = {}): st
   }
   if (problems.length > 0) return report([...problems, ...soft]);
 
-  const out: string[] = soft.length > 0 ? [report(soft)] : [];
-  for (const { q, at } of queries) if (!failed.has(q)) runQuery(scene, q, out, aspect, at ?? 0);
+  const out: string[] = [];
+  for (const { q, at, line } of queries) {
+    if (failed.has(q)) continue;
+    try {
+      runQuery(scene, q, out, aspect, at ?? 0);
+    } catch (e) {
+      if (q.cmd !== 'check' && q.cmd !== 'distance' && q.cmd !== 'nearest') throw e;
+      soft.push({ line, msg: e instanceof Error ? e.message : String(e) });
+    }
+  }
+  if (soft.length > 0) out.unshift(report(soft));
   if (tail !== undefined) out.push(tail);
   return out.join('\n');
 }

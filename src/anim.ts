@@ -4,6 +4,7 @@
 
 import type { Nodes, SceneNode, Value } from './types';
 import { TYPES, resolve } from './schema';
+import { isPrefab } from './query';
 
 const AXES = ['x', 'y', 'z'];
 
@@ -39,12 +40,12 @@ function progress(loop: Value | undefined, local: number, dur: number): number |
 
 /** The scene at time `t` (seconds). Returns `nodes` itself when nothing is animated. */
 export function animate(nodes: Nodes, t: number): Nodes {
-  return animationFrame(nodes, t).nodes;
+  return animationFrame(nodes, t, true).nodes;
 }
 
 /** Cameras and lights contribute identity transforms to their children.
  * When only those nodes move the renderer can reuse the stored mesh data. */
-export function animationFrame(nodes: Nodes, t: number): { nodes: Nodes; meshes: Nodes; moving: boolean } {
+export function animationFrame(nodes: Nodes, t: number, includeTemplates = false): { nodes: Nodes; meshes: Nodes; moving: boolean } {
   let out: Map<string, SceneNode> | undefined;
   let moving = false;
   let meshChanged = false;
@@ -55,7 +56,7 @@ export function animationFrame(nodes: Nodes, t: number): { nodes: Nodes; meshes:
     const path = p['prop'];
     if (typeof targetId !== 'string' || typeof path !== 'string') continue;
     const target: SceneNode | undefined = (out ?? nodes).get(targetId);
-    if (!target) continue;
+    if (!target || (!includeTemplates && isPrefab(nodes, targetId))) continue;
     const local = t - (p['delay'] as number);
     const dur = p['dur'] as number;
     const x = progress(p['loop'], local, dur);

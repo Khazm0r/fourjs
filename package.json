@@ -1,6 +1,6 @@
 {
   "name": "fourjs",
-  "version": "0.0.1",
+  "version": "0.2.0",
   "description": "A WebGPU 3D engine built to be driven by AI agents with as few tokens as possible.",
   "type": "module",
   "license": "MIT",
@@ -8,10 +8,13 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build && esbuild mcp/server.ts --bundle --platform=node --format=cjs --outfile=dist/mcp/server.cjs --log-level=warning",
     "mcp": "node dist/mcp/server.cjs",
+    "shot": "vite-node bench/shot.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "bench": "vite-node bench/tokens.ts",
-    "bench:runtime": "vite-node bench/runtime.ts"
+    "bench:worlds": "vite-node bench/worlds.ts",
+    "bench:runtime": "vite-node bench/runtime.ts",
+    "bench:highlands": "vite-node bench/highlands.ts"
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",

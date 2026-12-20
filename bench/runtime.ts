@@ -55,3 +55,27 @@ measure('bounds of 2000 boxes', () => {
   const reply = exec(placed, `bounds ${ids}`);
   if (!reply.startsWith('b0 min=') || !reply.includes('\nb1999 min=')) throw new Error(reply);
 });
+
+const forest = [
+  '+tree group', '+tree/trunk cylinder r=.14 h=1.6 bottom=0', '+tree/crown cone r=.8 h=2 on=trunk',
+  'scatter tree count=500 area=100,100 spacing=2 seed=42',
+].join('\n');
+const plant = (): Scene => {
+  const trees = new Scene();
+  if (exec(trees, forest) !== 'ok r1' || trees.nodes.size !== 1501) throw new Error('incomplete forest');
+  return trees;
+};
+measure('scatter 500 trees, 1500 nodes', plant);
+const trees = plant();
+measure('collisions and support, 500 trees', () => {
+  const reply = exec(trees, 'check collisions; check floating');
+  if (reply !== 'clear\nclear') throw new Error(reply);
+});
+for (const step of ['3,0,0', '0,3,0', '0,0,3']) {
+  const row = new Scene();
+  const reply = exec(row, `+tile box bottom=0; repeat tile 10000 step=${step}`);
+  if (reply !== 'ok r1') throw new Error(reply);
+  measure(`collisions, 10000 boxes step=${step}`, () => {
+    if (exec(row, 'check collisions') !== 'clear') throw new Error('unexpected collision');
+  });
+}

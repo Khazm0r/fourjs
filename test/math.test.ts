@@ -24,7 +24,7 @@ function expectMat(actual: Mat4, expected: Mat4, digits = 4): void {
 
 describe('compose', () => {
   it('is the identity for neutral inputs', () => {
-    expectMat(compose([0, 0, 0], [0, 0, 0], [1, 1, 1]), identity());
+    expect([...compose([0, 0, 0], [0, 0, 0], [1, 1, 1])]).toEqual([...identity()]);
   });
 
   it('stores the translation in the last column', () => {

@@ -1,0 +1,8 @@
+=scene bg=#cee3e5 ambient=.44
++land plane size=107 color=#acc77b
++tree group
++tree/trunk cylinder r=.14 h=1.6 color=brown bottom=0
++tree/crown cone r=.8 h=2 on=trunk color=#137357
+scatter tree count=500 area=100,100 spacing=2 seed=42 scale=.7..1.2 yaw=360 palette=#137357,#316844,#598449 part=crown
++sun light dir=1,-1.3,-.4 color=#ffe1b5 intensity=1.45
++cam camera pos=38,65,84 target=0,0,0 minAspect=1.35 fit=all

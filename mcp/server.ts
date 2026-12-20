@@ -22,11 +22,11 @@ import { extname, join, resolve, sep } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { World } from '../src/world';
 import { Scene } from '../src/scene';
 import { dump, exec, reference } from '../src/lang';
-import { renderImage } from '../src/trace';
-import { animate } from '../src/anim';
-import { encodePng } from './png';
+import { version } from '../package.json';
+import { renderPng } from './shot';
 
 function flag(name: string): string | undefined {
   const i = process.argv.indexOf(`--${name}`);
@@ -41,6 +41,7 @@ const file = flag('file');
 const viewerDir = resolve(__dirname, '..');
 
 const scene = new Scene();
+let world = new World();
 const WIDE = 16 / 9;
 /** Frame shape used by `pick` and `view`: the connected viewer's canvas, else 16:9. */
 let aspect = WIDE;
@@ -101,6 +102,12 @@ scene.onChange(() => {
 
 /** Runs a batch. `isError` says that it reported a problem and changed nothing. */
 function run(commands: string, frame = aspect): { text: string; isError: boolean } {
+  if (/^world\s/.test(commands)) {
+    const source=commands.slice(6).trim();
+    if(source==='reset'){world=new World();return {text:'ok',isError:false};}
+    const text=world.exec(source);
+    return {text,isError:text.startsWith('err')};
+  }
   const before = scene.rev;
   try {
     const text = exec(scene, commands, { aspect: frame, time: now() });
@@ -267,12 +274,13 @@ void viewerUp.then((watching) => {
     'Y up, metres, degrees. The full reference follows, so there is no need to send `help`.',
     watching ? `A person can watch at http://127.0.0.1:${port}/` : '',
     fileProblem === undefined ? '' : `Changes are NOT saved: ${fileProblem}`,
+    'Separate in-memory Highlands mode: prefix a batch with world and a space. Example: world +land terrain size=2000,2000 height=100; scatter pine count=100000; check world. Use world save for the recipe or world reset to clear. Live scene, shot and disk persistence are separate.',
     reference(),
   ]
     .filter((s) => s !== '')
     .join('\n');
 
-  const server = new McpServer({ name: 'four.js', version: '0.0.1' });
+  const server = new McpServer({ name: 'four.js', version });
 
   server.registerTool(
     'four',
@@ -297,8 +305,7 @@ void viewerUp.then((watching) => {
       // A tall frame is bounded by its height, so neither side exceeds what `width` allows.
       const w = Math.round(Math.min(width ?? 384, 1024 * aspect));
       const h = Math.max(1, Math.round(w / aspect));
-      const image = renderImage(animate(scene.nodes, time ?? 0), w, h);
-      return { content: [{ type: 'image', data: encodePng(w, h, image.data).toString('base64'), mimeType: 'image/png' }] };
+      return { content: [{ type: 'image', data: renderPng(scene.nodes, w, h, time).toString('base64'), mimeType: 'image/png' }] };
     },
   );
 

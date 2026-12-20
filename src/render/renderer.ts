@@ -449,8 +449,8 @@ export class Renderer {
   private writeGlobals(nodes: Nodes, ambient: number, aspect: number, lamps: readonly Light[], shadowSlot: number): void {
     const g = this.globalsData;
     g.fill(0);
-    const { eye, target, fov, near, far } = cameraPose(nodes);
-    g.set(multiply(perspective(fov, aspect, near, far), lookAt(eye, target)), G_VIEW_PROJ);
+    const { eye, target, fov, minAspect, near, far } = cameraPose(nodes);
+    g.set(multiply(perspective(fov, aspect, near, far, minAspect), lookAt(eye, target)), G_VIEW_PROJ);
     g.set(eye, G_CAM_POS);
     g[G_PARAMS] = ambient;
     g[G_PARAMS + 1] = lamps.length;

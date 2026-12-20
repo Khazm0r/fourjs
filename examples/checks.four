@@ -1,0 +1,9 @@
+=scene bg=#222b40 ambient=.42
++floor plane size=14 color=#607794
++coral box size=1.7 bottom=0 pos.x=-3.4 color=#ff5e59
++amber cylinder r=.83 h=1.25 bottom=0 pos.x=-2.5 color=#ffa63d
++orb sphere r=.68 pos.x=.25 bottom=.85 color=#30e7c2
++wall box size=2.3,2.4,.4 bottom=0 pos.x=2.8 color=#a9bccf
++gem sphere r=.45 bottom=0 xz=3,-1.45 color=#be78fc
++sun light dir=.8,-1.5,-1 intensity=1.25
++cam camera pos=0,4,13 target=0,1,0 fov=40 minAspect=1.18

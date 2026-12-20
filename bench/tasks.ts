@@ -25,14 +25,12 @@ export interface Task {
 export const TASKS: Task[] = [
   {
     name: 'table',
-    what: 'A table: a top and four legs.',
+    what: 'Build a table with a top and four legs.',
     fresh: true,
     kind: 'build',
     four: `+top box pos=0,.75,0 size=1.6,.1,.9 color=brown
-+l1 box pos=-.7,.35,-.35 size=.1,.7,.1 color=brown
-+l2 pos.x=.7
-+l3 pos=-.7,.35,.35
-+l4 pos.x=.7`,
++leg box pos=-.7,.35,-.35 size=.1,.7,.1 color=brown
+grid leg 2,2 step=1.4,.7`,
     three: `const wood = new THREE.MeshStandardMaterial({ color: 0x885533 });
 const top = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.1, 0.9), wood);
 top.position.set(0, 0.75, 0);
@@ -95,7 +93,7 @@ scene.background = new THREE.Color(0x112244);`,
   },
   {
     name: 'car',
-    what: 'A car as a group: body, cabin, four wheels, placed and turned as one.',
+    what: 'Place and turn one car group with a body, a cabin and four wheels.',
     fresh: true,
     kind: 'build',
     four: `+car group pos=2,0,1 rot=0,30,0
@@ -135,7 +133,7 @@ const rubber = new THREE.MeshStandardMaterial({ color: 0x000000 });
   },
   {
     name: 'edit',
-    what: 'Edit the car: paint the body blue, move the car, remove two wheels, make the cabin taller.',
+    what: 'Paint the car blue, move it, remove two wheels and raise the cabin height.',
     fresh: false,
     kind: 'build',
     four: `=body color=blue

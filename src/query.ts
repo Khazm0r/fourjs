@@ -1,7 +1,7 @@
 // Read-only spatial queries over a scene's node map.
 
-import { compose, identity, multiply, scaling, transformPoint } from './math';
-import type { Mat4, Vec3 } from './math';
+import { matrices, transformPoint } from './math';
+import type { Matrix, Vec3 } from './math';
 import { resolve, MESH_TYPES } from './schema';
 import type { Bounds, Nodes, SceneNode, Value } from './types';
 
@@ -55,26 +55,65 @@ export function shapeScale(node: SceneNode): Vec3 {
   }
 }
 
-function localMatrix(node: SceneNode): Mat4 | null {
-  if (!isMesh(node) && node.type !== 'group') return null;
-  const p = resolve(node);
-  return compose(vec3(p['pos'], ZERO), vec3(p['rot'], ZERO), vec3(p['scale'], ONE));
+function transforms<T extends Matrix>(ArrayType: new (length: number) => T) {
+  const { identity, multiply, compose, scaling } = matrices(ArrayType);
+
+  function localMatrix(node: SceneNode): T | null {
+    if (!isMesh(node) && node.type !== 'group') return null;
+    const p = resolve(node);
+    return compose(vec3(p['pos'], ZERO), vec3(p['rot'], ZERO), vec3(p['scale'], ONE));
+  }
+
+  /** Identity for an unknown id. */
+  function worldMatrix(nodes: Nodes, id: string): T {
+    let m: T | undefined;
+    const seen = new Set<string>();
+    let cur: string | undefined = id;
+    while (cur !== undefined && !seen.has(cur)) {
+      seen.add(cur);
+      const node = nodes.get(cur);
+      if (!node) break;
+      const local = localMatrix(node);
+      if (local) m = m ? multiply(local, m) : local;
+      cur = parentOf(node);
+    }
+    return m ?? identity();
+  }
+
+  /**
+   * Turns the unit geometry into this mesh: its size and, for a wedge or prism, the way it faces.
+   * `size` always names the node's own X, Y and Z extent, whichever way the shape is turned.
+   */
+  function shapeMatrix(node: SceneNode): T {
+    const s = shapeScale(node);
+    const facing = node.type === 'wedge' ? node.props['rise'] : node.type === 'prism' ? node.props['ridge'] : undefined;
+    const turn = facing === '-x' ? 180 : facing === '+z' ? -90 : facing === '-z' || facing === 'x' ? 90 : 0;
+    if (turn === 0) return scaling(s);
+    // After a quarter turn the unit shape's X runs along Z, so its X and Z sizes swap.
+    const inner: Vec3 = turn === 180 ? s : [s[2], s[1], s[0]];
+    return multiply(compose(ZERO, [0, turn, 0], ONE), scaling(inner));
+  }
+
+  function modelMatrix(nodes: Nodes, node: SceneNode): T {
+    return multiply(worldMatrix(nodes, node.id), shapeMatrix(node));
+  }
+
+  return { worldMatrix, shapeMatrix, modelMatrix };
 }
 
-/** Identity for an unknown id. */
-export function worldMatrix(nodes: Nodes, id: string): Mat4 {
-  let m = identity();
-  const seen = new Set<string>();
-  let cur: string | undefined = id;
-  while (cur !== undefined && !seen.has(cur)) {
-    seen.add(cur);
-    const node = nodes.get(cur);
-    if (!node) break;
-    const local = localMatrix(node);
-    if (local) m = multiply(local, m);
-    cur = parentOf(node);
+export const { worldMatrix, shapeMatrix } = transforms(Float32Array);
+export const precise = transforms(Float64Array);
+
+/** Templates can be edited, copied and explicitly measured without entering the world. */
+export function isPrefab(nodes: Nodes, id: string): boolean {
+  let node = nodes.get(id);
+  for (let depth = 0; node && depth < nodes.size; depth++) {
+    if (node.props['prefab'] === true) return true;
+    const parent = parentOf(node);
+    if (parent === undefined) break;
+    node = nodes.get(parent);
   }
-  return m;
+  return false;
 }
 
 /** False for an unknown id. */
@@ -86,17 +125,20 @@ export function isVisible(nodes: Nodes, id: string): boolean {
     seen.add(cur);
     const node = nodes.get(cur);
     if (!node) return !first;
-    if (node.props['visible'] === false) return false;
+    if (node.props['visible'] === false || node.props['prefab'] === true) return false;
     cur = parentOf(node);
     first = false;
   }
   return true;
 }
 
-/** Index once when a query or edit needs to walk more than one generation. */
-export function childIndex(nodes: Nodes): Map<string, string[]> {
+/** Omitting the edge to a template keeps its geometry out of its parent's
+ * bounds. An explicit query can still start a walk at the template itself. */
+export function childIndex(nodes: Nodes, { skipTemplates = false } = {}): Map<string, string[]> {
   const kids = new Map<string, string[]>();
-  for (const n of nodes.values()) indexChild(kids, n);
+  for (const n of nodes.values()) {
+    if (!skipTemplates || !n.props['prefab']) indexChild(kids, n);
+  }
   return kids;
 }
 
@@ -128,24 +170,10 @@ export function childrenOf(nodes: Nodes, id: string): string[] {
   return out;
 }
 
-/**
- * Turns the unit geometry into this mesh: its size and, for a wedge or prism, the way it faces.
- * `size` always names the node's own X, Y and Z extent, whichever way the shape is turned.
- */
-export function shapeMatrix(node: SceneNode): Mat4 {
-  const s = shapeScale(node);
-  const facing = node.type === 'wedge' ? node.props['rise'] : node.type === 'prism' ? node.props['ridge'] : undefined;
-  const turn = facing === '-x' ? 180 : facing === '+z' ? -90 : facing === '-z' || facing === 'x' ? 90 : 0;
-  if (turn === 0) return scaling(s);
-  // After a quarter turn the unit shape's X runs along Z, so its X and Z sizes swap.
-  const inner: Vec3 = turn === 180 ? s : [s[2], s[1], s[0]];
-  return multiply(compose(ZERO, [0, turn, 0], ONE), scaling(inner));
-}
-
 /** Ids of every mesh that is not a plane: what "the things in the scene" means when a ground is in it. */
 export function solidIds(nodes: Nodes): string[] {
   const out: string[] = [];
-  for (const n of nodes.values()) if (isMesh(n) && n.type !== 'plane') out.push(n.id);
+  for (const n of nodes.values()) if (isMesh(n) && n.type !== 'plane' && !isPrefab(nodes, n.id)) out.push(n.id);
   return out;
 }
 
@@ -165,7 +193,7 @@ export function unitHalf(node: SceneNode): Vec3 {
 }
 
 /** Corners of the unit shapes that have corners, as x, y, z triples. */
-const CORNERS: Partial<Record<string, readonly number[]>> = {
+export const CORNERS: Partial<Record<string, readonly number[]>> = {
   box: [-0.5, -0.5, -0.5, 0.5, -0.5, -0.5, -0.5, 0.5, -0.5, 0.5, 0.5, -0.5, -0.5, -0.5, 0.5, 0.5, -0.5, 0.5, -0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
   wedge: [-0.5, -0.5, -0.5, 0.5, -0.5, -0.5, 0.5, 0.5, -0.5, -0.5, -0.5, 0.5, 0.5, -0.5, 0.5, 0.5, 0.5, 0.5],
   prism: [-0.5, -0.5, -0.5, 0.5, -0.5, -0.5, 0, 0.5, -0.5, -0.5, -0.5, 0.5, 0.5, -0.5, 0.5, 0, 0.5, 0.5],
@@ -173,7 +201,7 @@ const CORNERS: Partial<Record<string, readonly number[]>> = {
 };
 
 /** Grows min and max by the exact extent of a unit shape under the matrix m. */
-function extend(type: string, m: Mat4, min: number[], max: number[]): void {
+function extend(type: string, m: Matrix, min: number[], max: number[]): void {
   const grow = (k: number, lo: number, hi: number): void => {
     if (lo < min[k]!) min[k] = lo;
     if (hi > max[k]!) max[k] = hi;
@@ -205,7 +233,7 @@ function extend(type: string, m: Mat4, min: number[], max: number[]): void {
 }
 
 /** Bounds from a model matrix that already includes the shape's scale and orientation. */
-export function meshBounds(type: string, model: Mat4): Bounds {
+export function meshBounds(type: string, model: Matrix): Bounds {
   const min: [number, number, number] = [Infinity, Infinity, Infinity];
   const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
   extend(type, model, min, max);
@@ -214,20 +242,21 @@ export function meshBounds(type: string, model: Mat4): Bounds {
 
 /**
  * World-space box of the meshes among `ids` and, unless `withDescendants` is false, everything
- * below them. Hidden meshes count. No ids means every node.
+ * below them. Hidden meshes count. Prefab subtrees count only when named.
+ * No ids means every mesh outside templates, including planes.
  */
 export function bounds(nodes: Nodes, ids: readonly string[], withDescendants = true): Bounds | null {
   const picked = ids.length === 0 ? nodes.keys() :
-    withDescendants ? descendants(childIndex(nodes), ids.filter((id) => nodes.has(id))) : ids;
+    withDescendants ? descendants(childIndex(nodes, { skipTemplates: true }), ids.filter((id) => nodes.has(id))) : ids;
 
   const min: [number, number, number] = [Infinity, Infinity, Infinity];
   const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
   let found = false;
   for (const id of picked) {
     const node = nodes.get(id);
-    if (!node || !isMesh(node)) continue;
+    if (!node || !isMesh(node) || (ids.length === 0 && isPrefab(nodes, id))) continue;
     found = true;
-    extend(node.type, multiply(worldMatrix(nodes, id), shapeMatrix(node)), min, max);
+    extend(node.type, precise.modelMatrix(nodes, node), min, max);
   }
   return found ? { min, max } : null;
 }

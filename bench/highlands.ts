@@ -1,0 +1,17 @@
+import { readFileSync } from 'node:fs';
+import { strict as assert } from 'node:assert';
+import { encode } from 'gpt-tokenizer';
+import { World, chunks } from '../src';
+const source = readFileSync('examples/highlands.four', 'utf8').split('scatter rock')[0]!.trim();
+const w = new World();
+const start = performance.now();
+assert.equal(w.exec(source), 'ok');
+const generated = performance.now();
+const cells = chunks(w);
+const report = w.check();
+assert.equal(w.plants.size, 100000);
+assert.equal(cells.reduce((n, c) => n + c.plants.length, 0), 100000);
+const replay = new World();
+assert.equal(replay.exec(w.save()), 'ok');
+for (const [id, p] of w.plants) assert.deepEqual(replay.plants.get(id), p);
+console.log({ ms: Math.round(generated - start), chunks: cells.length, bytes: Buffer.byteLength(w.save()), tokens: encode(w.save()).length, report });

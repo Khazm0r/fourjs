@@ -23,16 +23,16 @@ function spec(type: NodeType, key: string): PropSpec {
 describe('TYPES', () => {
   it('lists props in schema order', () => {
     expect(Object.keys(TYPES.box)).toEqual([
-      'pos', 'rot', 'scale', 'parent', 'visible', 'color', 'metal', 'rough', 'size',
+      'pos', 'rot', 'scale', 'parent', 'visible', 'prefab', 'color', 'metal', 'rough', 'size',
     ]);
     expect(Object.keys(TYPES.sphere).slice(-1)).toEqual(['r']);
     expect(Object.keys(TYPES.cylinder).slice(-2)).toEqual(['r', 'h']);
     expect(Object.keys(TYPES.plane).slice(-1)).toEqual(['size']);
-    expect(Object.keys(TYPES.group)).toEqual(['pos', 'rot', 'scale', 'parent', 'visible']);
+    expect(Object.keys(TYPES.group)).toEqual(['pos', 'rot', 'scale', 'parent', 'visible', 'prefab']);
     expect(Object.keys(TYPES.light)).toEqual([
       'kind', 'pos', 'dir', 'color', 'intensity', 'parent', 'visible', 'shadow',
     ]);
-    expect(Object.keys(TYPES.camera)).toEqual(['pos', 'target', 'fov', 'near', 'far', 'parent']);
+    expect(Object.keys(TYPES.camera)).toEqual(['pos', 'target', 'fov', 'minAspect', 'near', 'far', 'parent']);
     expect(Object.keys(TYPES.scene)).toEqual(['bg', 'ambient', 'cam']);
   });
 
@@ -40,7 +40,7 @@ describe('TYPES', () => {
     const line = Object.entries(TYPES.box)
       .map(([k, s]) => `${k}=${formatDefault(s)}`)
       .join(' ');
-    expect(line).toBe('pos=0 rot=0 scale=1 parent=none visible=1 color=#ccc metal=0 rough=.5 size=1');
+    expect(line).toBe('pos=0 rot=0 scale=1 parent=none visible=1 prefab=0 color=#ccc metal=0 rough=.5 size=1');
   });
 
   it('has the documented defaults', () => {
@@ -53,7 +53,7 @@ describe('TYPES', () => {
     expect(defaults('light')).toBe(
       'kind=sun pos=0 dir=-1,-2,-1 color=#fff intensity=1 parent=none visible=1 shadow=1',
     );
-    expect(defaults('camera')).toBe('pos=4,3,6 target=0 fov=50 near=.1 far=1000 parent=none');
+    expect(defaults('camera')).toBe('pos=4,3,6 target=0 fov=50 minAspect=0 near=.1 far=1000 parent=none');
     expect(defaults('scene')).toBe('bg=#1a1d23 ambient=.25 cam=none');
   });
 
@@ -419,6 +419,7 @@ describe('resolve', () => {
       rot: [0, 0, 0],
       scale: [1, 1, 1],
       visible: true,
+      prefab: false,
       color: '#ccc',
       metal: 0,
       rough: 0.5,
@@ -454,6 +455,7 @@ describe('resolve', () => {
       pos: [4, 3, 6],
       target: [0, 0, 0],
       fov: 70,
+      minAspect: 0,
       near: 0.1,
       far: 1000,
     });

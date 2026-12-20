@@ -1,0 +1,12 @@
++land terrain size=2000,2000 height=115 steps=256 octaves=5 seed=42
++sky sky time=16 clouds=.55
++sun sun intensity=1.2
++ocean water level=19 waves=.25
++fog fog density=.0035 color=#cee0dc
++wind wind strength=.65 direction=40
++forest biome surface=land altitude=20..90 slope=0..32 density=.8 seed=42
+scatter pine count=75000 biome=forest spacing=2 seed=42
+scatter oak count=25000 biome=forest spacing=2 seed=81
+scatter rock count=3500 surface=land spacing=1.6
+scatter bush count=9000 biome=forest spacing=1.4
+scatter flower count=12000 biome=forest

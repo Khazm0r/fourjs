@@ -13,6 +13,7 @@ function transform(): Record<string, PropSpec> {
     scale: { kind: 'vec3', def: vec(1, 1, 1), nonzero: true, doc: 'scale factor' },
     parent: { kind: 'ref', def: undefined, doc: 'parent node id' },
     visible: { kind: 'bool', def: true, doc: 'hides descendants too' },
+    prefab: { kind: 'bool', def: false, doc: 'keep this subtree as a template. Copies are ordinary nodes' },
   };
 }
 
@@ -90,6 +91,7 @@ export const TYPES: Record<NodeType, Specs> = Object.freeze({
     pos: { kind: 'vec3', def: vec(4, 3, 6), doc: 'eye position' },
     target: { kind: 'vec3', def: vec(0, 0, 0), doc: 'point looked at' },
     fov: { kind: 'num', def: 50, min: 1, max: 179, doc: 'vertical field of view, degrees' },
+    minAspect: { kind: 'num', def: 0, min: 0, max: 100, doc: 'preserve horizontal framing below this width/height ratio' },
     near: { kind: 'num', def: 0.1, ...positive, doc: 'near plane' },
     far: { kind: 'num', def: 1000, ...positive, doc: 'far plane' },
     parent: { kind: 'ref', def: undefined, doc: 'parent node id' },
@@ -122,7 +124,7 @@ export const TYPE_NOTES: Readonly<Record<NodeType, string>> = Object.freeze({
   prism: 'gable inside size: full width at the bottom, ridge on top along that axis',
   group: 'moves its children',
   light: 'dir is where a sun shines to; the first sun with shadow=1 casts shadows; at most 8 lights',
-  camera: 'fit=all|id moves it to frame that (all skips planes and invisible meshes), keeping its direction',
+  camera: 'near < far across tracks. minAspect preserves width on narrow frames. fit=all|id keeps direction (all prefers visible solids)',
   anim: 'drives target.prop from..to, both legal values of it; the stored scene is not changed',
   scene: 'set only',
 });

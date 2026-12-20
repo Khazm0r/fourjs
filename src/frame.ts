@@ -2,16 +2,16 @@
 import type { Nodes, SceneNode, Value } from './types';
 import { normalize, transformDir, transformPoint, type Vec3 } from './math';
 import { colorToLinear, MAX_LIGHTS, resolve } from './schema';
-import { isVisible, worldMatrix } from './query';
+import { isPrefab, isVisible, worldMatrix } from './query';
 
 const DEFAULT_CAMERA: SceneNode = { id: '', type: 'camera', props: {} };
 
 /** The camera the renderer uses: scene.cam, else the first camera node, else the defaults. */
-export function cameraPose(nodes: Nodes): { eye: Vec3; target: Vec3; fov: number; near: number; far: number } {
+export function cameraPose(nodes: Nodes): { eye: Vec3; target: Vec3; fov: number; minAspect: number; near: number; far: number } {
   let node: SceneNode | undefined;
   const ref = nodes.get('scene')?.props['cam'];
-  if (typeof ref === 'string' && nodes.get(ref)?.type === 'camera') node = nodes.get(ref);
-  if (!node) for (const n of nodes.values()) if (n.type === 'camera') { node = n; break; }
+  if (typeof ref === 'string' && nodes.get(ref)?.type === 'camera' && !isPrefab(nodes, ref)) node = nodes.get(ref);
+  if (!node) for (const n of nodes.values()) if (n.type === 'camera' && !isPrefab(nodes, n.id)) { node = n; break; }
   const cam = resolve(node ?? DEFAULT_CAMERA);
   let eye = cam['pos'] as unknown as Vec3;
   let target = cam['target'] as unknown as Vec3;
@@ -21,7 +21,10 @@ export function cameraPose(nodes: Nodes): { eye: Vec3; target: Vec3; fov: number
     eye = transformPoint(m, eye);
     target = transformPoint(m, target);
   }
-  return { eye, target, fov: cam['fov'] as number, near: cam['near'] as number, far: cam['far'] as number };
+  return {
+    eye, target, fov: cam['fov'] as number, minAspect: cam['minAspect'] as number,
+    near: cam['near'] as number, far: cam['far'] as number,
+  };
 }
 
 const DEFAULT_LIGHT: SceneNode = { id: '', type: 'light', props: {} };

@@ -1,0 +1,10 @@
++floor plane size=14 color=#3a4048 rough=.9
++tower group pos=-1.6,0,0 rot=0,25,0
++tower/base box pos.y=.5 color=orange
++tower/mid box pos=0,1.25,0 size=.7,.5,.7 color=#e8d9b0
++tower/top sphere pos=0,1.85,0 r=.35 color=red
++pillar cylinder pos=1.4,1,-.6 r=.4 h=2 color=cyan rough=.3
++ball sphere pos=.3,.45,1.8 r=.45 color=#8fd18b metal=.6 rough=.25
++sun light dir=-1,-2,-.6 intensity=1.2
++cam camera pos=5,3.5,7 target=0,.8,0
+=scene cam=cam

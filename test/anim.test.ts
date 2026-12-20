@@ -98,8 +98,8 @@ describe('anim in the language', () => {
     expect(exec(s, 'at 5 pick .5,.5', { aspect: 1 })).toBe('none');
     expect(exec(s, 'at 0 view', { aspect: 1, time: 5 })).toContain('b ');
     expect(exec(s, 'at 5 view', { aspect: 1 })).toBe('offscreen b\nbg 100%');
-    expect(exec(s, 'at x view')).toBe('err L1 expected at <seconds|now> bounds|pick|view ..');
-    expect(exec(s, 'at 2 ls')).toBe('err L1 expected at <seconds|now> bounds|pick|view ..');
+    expect(exec(s, 'at x view')).toBe('err L1 expected at <seconds|now> bounds|pick|view|check|distance|nearest ..');
+    expect(exec(s, 'at 2 ls')).toBe('err L1 expected at <seconds|now> bounds|pick|view|check|distance|nearest ..');
   });
 
   it('documents itself', () => {

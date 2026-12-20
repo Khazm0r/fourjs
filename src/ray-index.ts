@@ -2,11 +2,7 @@
 // an original target index. Its exact primitive is still tested by hitUnit.
 import type { Vec3 } from './math';
 import type { Bounds } from './types';
-
-interface Entry extends Bounds {
-  index: number; // -1 for a branch
-  end: number;   // first entry after this subtree
-}
+import { indexBounds, type BoundsEntry } from './bounds-index';
 
 function intersects(box: Bounds, origin: Vec3, dir: Vec3, near: number, far: number): boolean {
   for (let k = 0; k < 3; k++) {
@@ -29,13 +25,13 @@ function intersects(box: Bounds, origin: Vec3, dir: Vec3, near: number, far: num
 
 /** A balanced bounding volume hierarchy, flattened for stack-free traversal. */
 export class RayIndex {
-  private readonly entries: Entry[] = [];
+  private readonly entries: BoundsEntry[] = [];
   private readonly all: number[];
 
   constructor(count: number, boundsAt: (i: number) => Bounds) {
-    this.all = Array.from({ length: count }, (_, i) => i);
+    this.all = count < 4 ? Array.from({ length: count }, (_, i) => i) : [];
     if (count < 4) return;
-    const leaves = this.all.map((index) => {
+    this.entries = indexBounds(count, (index) => {
       const { min, max } = boundsAt(index);
       // The exact test uses a Float32 inverse. Allow for roundoff on either
       // side of shared faces and give a flat plane a nonzero thickness.
@@ -43,37 +39,8 @@ export class RayIndex {
       return {
         min: [min[0] - pad, min[1] - pad, min[2] - pad],
         max: [max[0] + pad, max[1] + pad, max[2] + pad],
-        index, end: 0,
-      } satisfies Entry;
+      };
     });
-    this.build(leaves);
-  }
-
-  private build(leaves: Entry[]): void {
-    if (leaves.length === 1) {
-      const leaf = leaves[0]!;
-      leaf.end = this.entries.length + 1;
-      this.entries.push(leaf);
-      return;
-    }
-    const min: [number, number, number] = [Infinity, Infinity, Infinity];
-    const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
-    for (const leaf of leaves) {
-      for (let k = 0; k < 3; k++) {
-        min[k] = Math.min(min[k]!, leaf.min[k]!);
-        max[k] = Math.max(max[k]!, leaf.max[k]!);
-      }
-    }
-    let axis = 0;
-    for (let k = 1; k < 3; k++) if (max[k]! - min[k]! > max[axis]! - min[axis]!) axis = k;
-    const centre = (leaf: Entry): number => leaf.min[axis]! + leaf.max[axis]!;
-    leaves.sort((a, b) => centre(a) - centre(b));
-    const branch = { min, max, index: -1, end: 0 };
-    this.entries.push(branch);
-    const mid = Math.floor(leaves.length / 2);
-    this.build(leaves.slice(0, mid));
-    this.build(leaves.slice(mid));
-    branch.end = this.entries.length;
   }
 
   /** Reuses the caller's scratch array. Traversal order is spatial, so the

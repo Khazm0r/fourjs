@@ -1,14 +1,16 @@
 import { MAX_LIGHTS, MESH_TYPES, TYPES, checkRange, checkStep, coerce, formatNum, isDefault, resolve, suggest } from './schema';
 import { bounds, childIndex, descendants, indexChild, isVisible, shapeScale, unitHalf, worldMatrix } from './query';
-import { cameraAxes, invert, transformDir, transformPoint } from './math';
+import { cameraAxes, halfFrustum, invert, transformDir, transformPoint } from './math';
 import type { Vec3 } from './math';
 import { animate } from './anim';
-import type { ApplyResult, Bounds, NodeType, Nodes, Op, OpError, PropSpec, Raw, SceneNode, Value } from './types';
+import { placements } from './layout';
+import type { ApplyResult, Bounds, LayoutOp, NodeType, Nodes, Op, OpError, PropSpec, Raw, SceneNode, Value } from './types';
 
 const ID_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 /** Words that mean something else where an id is expected: `target=none`, `fit=all`, `at now`. */
 const RESERVED: readonly string[] = ['none', 'all', 'now'];
 const MAX_REVISIONS = 256;
+const MAX_GENERATED_NODES = 100_000;
 const COMPONENTS: Readonly<Record<string, readonly string[]>> = { vec3: ['x', 'y', 'z'], vec2: ['x', 'y'] };
 const NUM: PropSpec = { kind: 'num', def: 0, doc: '' };
 
@@ -287,7 +289,7 @@ function applyHelpers(
     }
     const { x, y, z } = cameraAxes(eye, target);
     const centre: Vec3 = [(box.min[0] + box.max[0]) / 2, (box.min[1] + box.max[1]) / 2, (box.min[2] + box.max[2]) / 2];
-    const tanV = Math.tan(((cam['fov'] as number) * Math.PI) / 360);
+    const tanV = halfFrustum(cam['fov'] as number, aspect, cam['minAspect'] as number);
     const tanH = tanV * aspect;
     // The smallest distance at which every corner of the box is inside the frame.
     let dist = 0;
@@ -342,6 +344,9 @@ function applyHelpers(
  * Ordinary property changes leave the cached relationships intact. */
 class Batch {
   readonly nodes: Draft;
+  opIndex = 0;
+  generated = 0;
+  private readonly clipChanges = new Map<string, number>();
   private cached?: DraftIndex;
 
   constructor(nodes: Nodes) {
@@ -354,6 +359,7 @@ class Batch {
 
   add(node: SceneNode): void {
     this.nodes.set(node.id, node);
+    this.noteClips(node);
     // A copied anim with children reserved its id before their tracks.
     // Rebuild in map order so the last track still wins on a shared property.
     if (node.type === 'anim' && this.cached?.children.has(node.id)) this.cached = undefined;
@@ -363,6 +369,39 @@ class Batch {
   update(old: SceneNode, node: SceneNode): void {
     if (node.type === 'anim' || parentOf(old) !== parentOf(node)) this.cached = undefined;
     this.nodes.set(node.id, node);
+    this.noteClips(node);
+  }
+
+  private noteClips(node: SceneNode): void {
+    if (node.type === 'camera') this.clipChanges.set(node.id, this.opIndex);
+    if (node.type !== 'anim') return;
+    const { target, prop } = node.props;
+    if (typeof target === 'string' && (prop === 'near' || prop === 'far')) this.clipChanges.set(target, this.opIndex);
+  }
+
+  /** Check final values, so a batch can change both planes in either order.
+   * Ranges stay disjoint even for tracks with different delays and loops. */
+  checkClips(errors: OpError[]): void {
+    for (const [id, index] of this.clipChanges) {
+      const camera = this.nodes.get(id);
+      if (camera?.type !== 'camera') continue;
+      const p = resolve(camera);
+      let near = p['near'] as number;
+      let far = p['far'] as number;
+      for (const track of this.index.tracks.get(id) ?? []) {
+        const path = track.props['prop'];
+        if (path !== 'near' && path !== 'far') continue;
+        const ends = resolve(track);
+        const from = ends['from'] as number, to = ends['to'] as number;
+        if (path === 'near') near = Math.max(near, from, to);
+        else far = Math.min(far, from, to);
+      }
+      if (near >= far) {
+        errors.push({ index, msg: `camera '${id}' needs near < far (max near=${formatNum(near)}, min far=${formatNum(far)})` });
+      } else if (!Number.isFinite(Math.fround(near * (far / (near - far))))) {
+        errors.push({ index, msg: `camera '${id}' clip range exceeds GPU precision` });
+      }
+    }
   }
 
   /** Reuse the child lists for a run of deletes. The other lookups become stale. */
@@ -375,7 +414,7 @@ class Batch {
 
 class DraftIndex {
   readonly children = new Map<string, string[]>();
-  readonly animations: SceneNode[] = [];
+  readonly trackOrder = new Map<string, number>();
   readonly tracks = new Map<string, SceneNode[]>();
   lights = 0;
 
@@ -387,7 +426,7 @@ class DraftIndex {
     indexChild(this.children, n);
     if (n.type === 'light') this.lights++;
     if (n.type === 'anim' && typeof n.props['target'] === 'string') {
-      this.animations.push(n);
+      this.trackOrder.set(n.id, this.trackOrder.size);
       const list = this.tracks.get(n.props['target']);
       if (list) list.push(n);
       else this.tracks.set(n.props['target'], [n]);
@@ -436,15 +475,16 @@ function copySubtree(batch: Batch, srcId: string, dstId: string, ownTarget: bool
   const driven = copy?.props['target'];
   const inner = copy?.type === 'anim' && !ownTarget && typeof driven === 'string' ? renamed.get(driven) : undefined;
   if (copy && inner !== undefined) draft.set(dstId, makeNode(dstId, 'anim', { ...copy.props, target: inner }));
-  // Only original tracks can drive the source. Keep their insertion order.
-  const animations = renamed.size === 1 ? index.tracks.get(srcId) ?? [] : index.animations;
-  const count = animations.length;
-  for (let i = 0; i < count; i++) {
-    const a = animations[i]!;
+  // Look up only the source subtree's tracks. Scanning every earlier copy's
+  // animations made generating a forest of animated trees quadratic.
+  const animations: SceneNode[] = [];
+  for (const id of renamed.keys()) {
+    for (const a of index.tracks.get(id) ?? []) if (!renamed.has(a.id)) animations.push(a);
+  }
+  if (animations.length > 1) animations.sort((a, b) => index.trackOrder.get(a.id)! - index.trackOrder.get(b.id)!);
+  for (const a of animations) {
     const target = a.props['target'];
-    if (a.type !== 'anim' || typeof target !== 'string' || renamed.has(a.id)) continue;
-    const to = renamed.get(target);
-    if (to === undefined) continue;
+    const to = renamed.get(target as string)!;
     const newId = rename(a.id);
     if (draft.has(newId)) return clash(a, newId, 'anim');
     const clone = makeNode(newId, 'anim', { ...a.props, target: to });
@@ -515,9 +555,92 @@ function clearReferences(draft: Draft, gone: ReadonlySet<string>): void {
   }
 }
 
+function layout(batch: Batch, op: LayoutOp, aspect: number): string | undefined {
+  const { id, props } = op;
+  const source = batch.nodes.get(id);
+  if (!source) return noNode(batch.nodes, id);
+  if (!isMeshType(source.type) && source.type !== 'group') return `${op.op} needs a mesh or group`;
+  const prefix = props['prefix'] ?? id;
+  const parent = props['parent'];
+  if (typeof prefix !== 'string' || !ID_RE.test(prefix)) return `bad prefix '${String(prefix)}'`;
+  if (parent !== undefined && typeof parent !== 'string') return 'parent needs an id or none';
+  const reuse = !source.props['prefab'] && props['prefix'] === undefined && parent === undefined;
+  let plan: ReturnType<typeof placements>;
+  try {
+    plan = placements(source, op);
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+  const { index } = batch;
+  const tree = descendants(index.children, [id]);
+  if (parent !== undefined && tree.has(parent)) return `cannot place copies inside their source '${id}'`;
+  let perCopy = tree.size;
+  for (const key of tree) perCopy += index.tracks.get(key)?.length ?? 0;
+  batch.generated += perCopy * (plan.length - Number(reuse));
+  if (batch.generated > MAX_GENERATED_NODES) return `at most ${MAX_GENERATED_NODES} generated nodes per batch`;
+
+  const part = props['part'];
+  const target = part === undefined ? id : tree.has(String(part)) ? String(part) : `${id}_${part}`;
+  if (plan[0]?.color !== undefined) {
+    if (!tree.has(target) || !isMeshType(batch.nodes.get(target)!.type)) {
+      return 'palette needs a mesh or part=child naming a mesh in the source';
+    }
+  }
+  const baseScale = resolve(source)['scale'] as unknown as Vec3;
+
+  // Copies retain animation tracks. Refuse a layout a track would immediately undo.
+  const pos = resolve(source)['pos'] as unknown as Vec3;
+  for (const a of index.tracks.get(id) ?? []) {
+    const path = a.props['prop'];
+    const axis = ['pos.x', 'pos.y', 'pos.z'].indexOf(String(path));
+    if ((axis >= 0 && plan.some((p) => Math.abs(p.pos[axis]! - pos[axis]!) >= .00005)) ||
+        (String(path).startsWith('scale.') && plan[0]?.factor !== undefined) ||
+        (path === 'rot.y' && plan.some((p) => p.yaw !== undefined))) {
+      return `${path} of '${id}' is driven by anim '${a.id}'. Place a parent group instead`;
+    }
+  }
+
+  // Move the original last, keeping a stable source for all independent copies.
+  const place = (i: number, original: boolean): string | undefined => {
+    const p = plan[i]!;
+    const values: Record<string, Raw> = { pos: p.pos };
+    if (p.yaw !== undefined) values['rot.y'] = p.yaw;
+    if (parent !== undefined) values['parent'] = parent;
+    if (p.factor !== undefined) values['scale'] = baseScale.map(v => v * p.factor!);
+    if (p.color !== undefined && part === undefined) values['color'] = p.color;
+    const name = original ? id : `${prefix}_${reuse ? i : i + 1}`;
+    const problem = original
+      ? applyOp(batch, { op: 'set', id, props: values }, aspect)
+      : applyOp(batch, { op: 'add', id: name, like: id, props: values }, aspect);
+    if (problem || part === undefined || p.color === undefined) return problem;
+    const suffix = target.startsWith(id + '_') ? target.slice(id.length + 1) : target;
+    const mesh = original || target === id ? (original ? target : name) : `${name}_${suffix}`;
+    return applyOp(batch, { op: 'set', id: mesh, props: { color: p.color } }, aspect);
+  };
+  for (let i = Number(reuse); i < plan.length; i++) {
+    const problem = place(i, false);
+    if (problem) return problem;
+  }
+  return reuse ? place(0, true) : undefined;
+}
+
 function applyOp(batch: Batch, op: Exclude<Op, { op: 'del' }>, aspect: number): string | undefined {
   const draft = batch.nodes;
   switch (op.op) {
+    case 'grid':
+    case 'repeat':
+    case 'circle':
+    case 'scatter':
+    case 'path':
+      return layout(batch, op, aspect);
+    case 'prefab': {
+      const source = draft.get(op.like ?? op.id);
+      if (!source) return noNode(draft, op.like ?? op.id);
+      if (!isMeshType(source.type) && source.type !== 'group') return 'prefab needs a mesh or group';
+      return op.like === undefined
+        ? applyOp(batch, { op: 'set', id: op.id, props: { prefab: true } }, aspect)
+        : applyOp(batch, { op: 'add', id: op.id, like: op.like, props: { prefab: true, parent: 'none' } }, aspect);
+    }
     case 'add': {
       const { id } = op;
       if (typeof id !== 'string' || !ID_RE.test(id)) return `bad id '${String(id)}'`;
@@ -530,7 +653,11 @@ function applyOp(batch: Batch, op: Exclude<Op, { op: 'del' }>, aspect: number): 
         if (!src) return noNode(draft, op.like);
         if (src.type === 'scene') return `cannot copy 'scene'`;
         type = src.type;
-        base = src.props;
+        if (src.props['prefab']) {
+          const instance = { ...src.props };
+          delete instance['prefab'];
+          base = instance;
+        } else base = src.props;
       }
       if (type === 'scene') return `cannot add a 'scene' node`;
       if (typeof type !== 'string' || !has(TYPES, type)) {
@@ -579,6 +706,7 @@ export function draftEdits(nodes: Nodes, ops: readonly Op[], aspect: number):
   for (let index = 0; index < ops.length;) {
     const op = ops[index]!;
     if (op.op !== 'del') {
+      batch.opIndex = index;
       const msg = applyOp(batch, op, aspect);
       if (msg !== undefined) errors.push({ index, msg });
       index++;
@@ -605,7 +733,9 @@ export function draftEdits(nodes: Nodes, ops: readonly Op[], aspect: number):
     }
     if (gone.size > 0) clearReferences(draft, gone);
   }
-  return errors.length > 0 ? { ok: false, errors } : { ok: true, nodes: draft };
+  batch.checkClips(errors);
+  if (errors.length > 0) return { ok: false, errors: errors.sort((a, b) => a.index - b.index) };
+  return { ok: true, nodes: draft };
 }
 
 export class Scene {
@@ -629,6 +759,10 @@ export class Scene {
 
   get rev(): number {
     return this.current.rev;
+  }
+
+  get canUndo(): boolean {
+    return this.cursor > 0;
   }
 
   /** `aspect` is the width / height of the frame a camera `fit` should fill. Default 16:9. */

@@ -25,7 +25,7 @@ function el<T extends HTMLElement>(id: string): T {
 }
 
 const stage = el<HTMLDivElement>('stage');
-const canvas = el<HTMLCanvasElement>('canvas');
+let canvas = el<HTMLCanvasElement>('canvas');
 /** Seconds on the scene clock. In live mode it follows the server's clock. */
 let clockOffset = performance.now() / 1000;
 const now = (): number => performance.now() / 1000 - clockOffset;
@@ -41,6 +41,7 @@ const input = el<HTMLTextAreaElement>('input');
 const compact = el<HTMLButtonElement>('compact');
 const entryHint = el<HTMLSpanElement>('entry-hint');
 
+const sceneStart = performance.now();
 const scene = new Scene();
 el('version').textContent = VERSION;
 const examples = el<HTMLElement>('examples');
@@ -62,6 +63,7 @@ const liveParam = params.get('live');
 const live = liveParam === null ? undefined : /^https?:/.test(liveParam) ? liveParam.replace(/\/$/, '') : '';
 
 const hybrid = params.get('renderer') === 'hybrid';
+if (hybrid) canvas.dataset.start = String(sceneStart);
 const webgl = hybrid || params.get('renderer') === 'webgl2';
 const backend = hybrid ? 'Hybrid rendering' : webgl ? 'WebGL2' : 'WebGPU';
 let renderer: Pick<Renderer, 'render' | 'snapshot' | 'destroy'> | undefined;
@@ -287,7 +289,7 @@ window.addEventListener('pagehide', event => {
   closed = true;
   renderer?.destroy();
   renderer = undefined;
-  if (!webgl) Renderer.releaseIdleResources();
+  if (!webgl || hybrid) Renderer.releaseIdleResources();
 });
 
 function startExamples(initialPlan?: string) {
@@ -304,13 +306,30 @@ function startExamples(initialPlan?: string) {
   if (isInitial(scene)) loadExample(Object.hasOwn(recipes, requested) ? requested : 'starter', initialPlan);
 }
 
-// Request WebGPU before parsing the default scene. Load the alternative
-// backend and its prepared clock only when explicitly selected.
+// A canvas already bound to WebGPU cannot acquire a WebGL2 context if
+// startup fails after configuration. Keep the console on the replacement.
+function replaceCanvas() {
+  const replacement = canvas.cloneNode(false) as HTMLCanvasElement;
+  canvas.replaceWith(replacement);
+  canvas = replacement;
+  return canvas;
+}
+
+// Fetch the worker kernel alongside the demo code, only for isolated
+// hybrid pages. GPU setup is deferred until the initial motion is visible.
+const cpu = hybrid && live === undefined && window.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined'
+  ? import('../render/first-frame').then(m => m.createFrameStream, error => {
+    console.warn('four.js: CPU renderer unavailable', error);
+    return undefined;
+  }) : undefined;
+
+// The default WebGPU path still requests the device before parsing.
 const opening = webgl ? import('./webgl').then(({ webglView, hybridView, aureliaPlan }) => {
   if (closed) return;
   if (live === undefined) startExamples(aureliaPlan);
-  const view = hybrid && live === undefined ? hybridView : webglView;
-  return view(canvas, scene, now, unavailable);
+  return hybrid && live === undefined
+    ? hybridView(canvas, scene, now, unavailable, cpu, replaceCanvas)
+    : webglView(canvas, scene, now, unavailable);
 }) : Renderer.create(canvas, scene, now);
 
 if (live === undefined) {
@@ -360,7 +379,7 @@ opening.then(r => {
   if (!r) return;
   if (closed) {
     r.destroy();
-    if (!webgl) Renderer.releaseIdleResources();
+    if (!webgl || hybrid) Renderer.releaseIdleResources();
     return;
   }
   renderer = r;

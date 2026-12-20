@@ -5,7 +5,7 @@ export { Scene } from './scene';
 export { exec, clearSceneCache, diffNodes, dump } from './lang';
 export { Renderer } from './render/renderer';
 export { WebGLRenderer } from './render/webgl';
-export { renderFirstFrame } from './render/first-frame';
+export { createFrameStream, renderFirstFrame } from './render/first-frame';
 export { packPlan } from './plan-encode';
 export { shapeScale, shapeMatrix, unitHalf, solidIds, worldMatrix, isVisible, isPrefab, bounds, childrenOf } from './query';
 export { cameraAxes, isMirrored } from './math';

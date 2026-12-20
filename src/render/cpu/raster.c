@@ -4,6 +4,7 @@
 typedef unsigned u32;
 typedef float F4 __attribute__((vector_size(16)));
 typedef int I4 __attribute__((vector_size(16)));
+#include "shade4.h"
 typedef struct { F4 depth; I4 face; } Pixel;
 typedef struct { float x,y,z; } V3;
 typedef struct { float x,y,z,w; } Clip;
@@ -89,6 +90,22 @@ void project(Job *job,int begin,int end) {
 static inline int lower(float x, int limit) {return (int)maxf(0.f,minf(x,limit));}
 static inline int upper(float x, int limit) {return (int)maxf(0.f,minf(__builtin_ceilf(x),limit));}
 
+// Enclose long, thin triangles between two lines parallel to their
+// longest vertical edge. Limit the inner loops to this band at row y.
+// Include the entire pixel height and a rounding margin on both sides.
+typedef struct { float slope, x0, x1, y; } Band;
+static inline Band band(V3 a,V3 b,V3 c) {
+    if (b.y<a.y) { V3 t=a;a=b;b=t; }
+    if (c.y<a.y) { V3 t=a;a=c;c=t; }
+    if (b.y>c.y) { V3 t=b;b=c;c=t; }
+    float slope=(c.x-a.x)/(c.y-a.y);
+    float other=b.x-slope*(b.y-a.y);
+    float pad=1.f+1e-5f*(max3(__builtin_fabsf(a.x),__builtin_fabsf(b.x),__builtin_fabsf(c.x))
+                       +__builtin_fabsf(slope)*(1.f+maxf(__builtin_fabsf(a.y),__builtin_fabsf(c.y))));
+    return (Band){slope,minf(a.x,other)+minf(slope,0.f)-pad,
+                  maxf(a.x,other)+maxf(slope,0.f)+pad,a.y};
+}
+
 // Orthographic shadow pass, both windings, with polygon offset.
 void shadowRows(Job *job,int y0,int y1) {
     float *map=job->shadow;
@@ -111,11 +128,20 @@ void shadowRows(Job *job,int y0,int y1) {
             float dx=((b.z-a.z)*cy-(c.z-a.z)*by)*inv;
             float dy=((c.z-a.z)*bx-(b.z-a.z)*cx)*inv;
             float bias=2.f*maxf(__builtin_fabsf(dx),__builtin_fabsf(dy))+1.2e-7f;
+            int narrow=x1-x0>32 && bottom-top>4.f;
+            Band span;
+            if (narrow) span=band(a,b,c);
             // Work on aligned groups of four depth texels. The edge tests
             // also mask out lanes just outside the original bounding box.
             for (int y=first;y<last;y++) {
                 float wy=y+.5f-a.y;
-                for (int x=x0&~3;x<x1;x+=4) {
+                int left=x0,right=x1;
+                if (narrow) {
+                    float shift=(y-span.y)*span.slope;
+                    left=lower(maxf(x0,span.x0+shift),x1);
+                    right=upper(span.x1+shift,x1);
+                }
+                for (int x=left&~3;x<right;x+=4) {
                     F4 wx=(F4){.5f,1.5f,2.5f,3.5f}+((float)x-a.x);
                     F4 u=(wx*cy-wy*cx)*inv;
                     F4 v=(wy*bx-wx*by)*inv;
@@ -147,10 +173,19 @@ static void cover(Pixel *rows,int width,int y0,int y1,V3 a,V3 b,V3 c,int index,i
     float inv=1.f/det;
     F4 ox=(F4){.375f,.875f,.125f,.625f}-a.x;
     F4 oy=(F4){.125f,.375f,.625f,.875f}-a.y;
+    int narrow=x1-x0>16 && bottom-top>4.f;
+    Band span;
+    if (narrow) span=band(a,b,c);
     for (int y=first;y<last;y++) {
         Pixel *row=rows+(y-y0)*width;
         F4 wy=oy+(float)y;
-        for (int x=x0;x<x1;x++) {
+        int left=x0,right=x1;
+        if (narrow) {
+            float shift=(y-span.y)*span.slope;
+            left=lower(maxf(x0,span.x0+shift),x1);
+            right=upper(span.x1+shift,x1);
+        }
+        for (int x=left;x<right;x++) {
             F4 wx=ox+(float)x;
             F4 u=(wx*cy-wy*cx)*inv;
             F4 v=(wy*bx-wx*by)*inv;
@@ -254,14 +289,43 @@ static u32 resolveEdge(const Job *job,I4 ids,int x,int y) {
     return 0xff000000|(((rb+0x20002)>>2)&0xff00ff)|(((g+0x200)>>2)&0xff00);
 }
 
+// Shade runs of four pixels on a single flat triangle in parallel.
+static int flat4(const Job *job,const Pixel *buf,int index,int x,int y,u32 *out) {
+    I4 all=(buf[1].face==index)&(buf[2].face==index)&(buf[3].face==index);
+    if (!wasm_i32x4_all_true(all)) return 0;
+    const Item *m=job->items+(index>>10)-1;
+    const unsigned short *ix=m->indices+3*(index&1023);
+    const Vertex *a=m->out+ix[0],*b=m->out+ix[1],*c=m->out+ix[2];
+    if (variation(a->n,b->n)+variation(a->n,c->n)>0.f) return 0;
+    F4 sx=(F4){.5f,1.5f,2.5f,3.5f}+(float)x;
+    float sy=y+.5f;
+    F4 ax=a->clip.x-a->clip.w*sx,bx=b->clip.x-b->clip.w*sx,cx=c->clip.x-c->clip.w*sx;
+    float ay=a->clip.y-a->clip.w*sy,by=b->clip.y-b->clip.w*sy,cy=c->clip.y-c->clip.w*sy;
+    F4 t=bx*cy-cx*by,u=cx*ay-ax*cy,v=ax*by-bx*ay;
+    F4 sum=t+u+v;
+    F4 mag=__builtin_elementwise_abs(t)+__builtin_elementwise_abs(u)+__builtin_elementwise_abs(v);
+    if (wasm_v128_any_true(__builtin_elementwise_abs(sum)<=1e-7f*mag)) return 0;
+    F4 d=1.f/sum;
+    u*=d;v*=d;
+    F4 px=a->p.x+u*(b->p.x-a->p.x)+v*(c->p.x-a->p.x);
+    F4 py=a->p.y+u*(b->p.y-a->p.y)+v*(c->p.y-a->p.y);
+    F4 pz=a->p.z+u*(b->p.z-a->p.z)+v*(c->p.z-a->p.z);
+    V3 n=normalize(a->n);
+    wasm_v128_store(out,shade4(job->frame,job->shadow,m->model+32,px,py,pz,n.x,n.y,n.z));
+    return 1;
+}
+
 void drawRows(Job *job,Pixel *buf,int y0,int y1) {
     visibility(job,buf,y0,y1);
     for (int y=y0;y<y1;y++) {
         u32 *out=job->image+y*job->width;
         for (int x=0;x<job->width;x++) {
-            I4 f=buf++->face;
-            out[x]=(f[0]==f[1] && f[0]==f[2] && f[0]==f[3]) ?
-                fragment(job,f[0],x,y) : resolveEdge(job,f,x,y);
+            I4 f=buf->face;
+            if (wasm_i32x4_all_true(f==f[0])) {
+                if (f[0] && x+4<=job->width && flat4(job,buf,f[0],x,y,out+x)) {buf+=4;x+=3;continue;}
+                out[x]=fragment(job,f[0],x,y);
+            } else out[x]=resolveEdge(job,f,x,y);
+            buf++;
         }
     }
 }

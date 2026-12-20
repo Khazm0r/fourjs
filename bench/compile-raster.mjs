@@ -18,6 +18,6 @@ execFileSync(join(bin, 'lld'), [
 ], { stdio: 'inherit' });
 const code = readFileSync(out + '.wasm');
 writeFileSync(src + '/kernel.ts',
-  '// Generated from raster.c and shade.h by node bench/compile-raster.mjs (LLVM 22.1.3).\n' +
+  '// Generated from raster.c, shade.h and shade4.h by node bench/compile-raster.mjs (LLVM 22.1.3).\n' +
   "export const kernel = '" + code.toString('base64') + "';\n");
 console.log('First-frame kernel:', code.byteLength, 'bytes');

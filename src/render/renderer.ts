@@ -426,6 +426,11 @@ export class Renderer {
     device.queue.submit([encoder.finish()]);
   }
 
+  /** Wait for previously submitted work before replacing a separate preview canvas. */
+  done(): Promise<void> {
+    return this.device.queue.onSubmittedWorkDone();
+  }
+
   snapshot(): string {
     // The canvas keeps the frame just rendered until this task ends, so reading it back here is safe.
     this.render();

@@ -1,5 +1,11 @@
 # four.js 0.5
 
+The [hybrid first frame](docs/first-frame.md) renders a full-resolution
+CPU image before starting WebGL2. Try `/?example=aurelia&renderer=hybrid`
+after `npm run dev`. On the clock benchmark the initial image took
+145.92 ms in the median of eight new Chrome processes, including worker
+startup and transfer to the canvas. GPU animation begins later.
+
 Try [scene plans and the optional WebGL2 renderer](docs/scene-plans.md)
 at `/?example=aurelia&renderer=webgl2`. The clock takes 1,581 input tokens
 plus three for the reply, down from 2,063 total for the previous compact

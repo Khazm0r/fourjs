@@ -61,8 +61,9 @@ const params = new URLSearchParams(location.search);
 const liveParam = params.get('live');
 const live = liveParam === null ? undefined : /^https?:/.test(liveParam) ? liveParam.replace(/\/$/, '') : '';
 
-const webgl = params.get('renderer') === 'webgl2';
-const backend = webgl ? 'WebGL2' : 'WebGPU';
+const hybrid = params.get('renderer') === 'hybrid';
+const webgl = hybrid || params.get('renderer') === 'webgl2';
+const backend = hybrid ? 'Hybrid rendering' : webgl ? 'WebGL2' : 'WebGPU';
 let renderer: Pick<Renderer, 'render' | 'snapshot' | 'destroy'> | undefined;
 
 function appendLines(parent: HTMLElement, text: string, kind: 'in' | 'out'): void {
@@ -122,7 +123,7 @@ function replaceScene(lines: string[]): string {
 /** Replacing an example takes one undo step. Keep large recipes folded in the log. */
 function loadExample(id: string, initialPlan?: string): void {
   const example = recipes[id]!;
-  // Only the first WebGL2 clock can use the prepared initial revision.
+  // Only the initial clock can use the prepared revision.
   // Its log, compact action and later switches all use the editable source.
   const reply = initialPlan && id === 'aurelia' && isInitial(scene)
     ? exec(scene, initialPlan, { cache: false })
@@ -305,10 +306,11 @@ function startExamples(initialPlan?: string) {
 
 // Request WebGPU before parsing the default scene. Load the alternative
 // backend and its prepared clock only when explicitly selected.
-const opening = webgl ? import('./webgl').then(({ webglView, aureliaPlan }) => {
+const opening = webgl ? import('./webgl').then(({ webglView, hybridView, aureliaPlan }) => {
   if (closed) return;
   if (live === undefined) startExamples(aureliaPlan);
-  return webglView(canvas, scene, now, unavailable);
+  const view = hybrid && live === undefined ? hybridView : webglView;
+  return view(canvas, scene, now, unavailable);
 }) : Renderer.create(canvas, scene, now);
 
 if (live === undefined) {

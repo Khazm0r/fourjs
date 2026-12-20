@@ -797,6 +797,7 @@ export function draftEdits(nodes: Nodes, ops: readonly Op[], aspect: number):
 // Internal handoff from the command parser. Only a previously validated
 // initial revision may enter here. Keep this out of the public entry point.
 export const replayInitial = Symbol('replayInitial');
+export const adoptInitial = Symbol('adoptInitial');
 const root = makeNode('scene', 'scene', {});
 
 /** JS consumers can cast away ReadonlyMap. Don't cache a modified root. */
@@ -851,8 +852,13 @@ export class Scene {
 
   /** @internal Reuse frozen nodes but never share a mutable Map or history. */
   [replayInitial](nodes: Nodes | readonly (readonly [string, SceneNode])[]): number {
-    if (this.rev !== 0) throw new Error('expected an empty scene');
-    return this.commit(new Map(nodes)).rev;
+    return this[adoptInitial](new Map(nodes));
+  }
+
+  /** @internal Take ownership of a freshly decoded, fully validated map. */
+  [adoptInitial](nodes: Map<string, SceneNode>): number {
+    if (!isInitial(this)) throw new Error('expected an empty scene');
+    return this.commit(nodes).rev;
   }
 
   private commit(nodes: Nodes): { ok: true; rev: number } {

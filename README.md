@@ -1,5 +1,11 @@
 # four.js 0.5
 
+Try [scene plans and the optional WebGL2 renderer](docs/scene-plans.md)
+at `/?example=aurelia&renderer=webgl2`. The clock takes 1,581 input tokens
+plus three for the reply, down from 2,063 total for the previous compact
+source. Run `npm run bench:plan` to verify both encodings and time fresh
+scene builds. Packing is a separate build step.
+
 The [startup guide](docs/startup.md) covers repeated scene loads, optional
 build-time compilation, sharing WebGPU resources, and separate timings
 for fresh browsers and subsequent openings.
@@ -119,7 +125,8 @@ You can append `?example=bay`, `?example=forest` or `?example=checks` to the
 address. In **Checks**, click **Run checks**, **Repair and check**, then **Undo**.
 The Scene examples work in the console, the CPU snapshot tool and MCP.
 Use the WebGL2 world editor for Alpine, Highlands and other world recipes.
-WebGPU is needed for the live picture. The console and CPU rendering also work without it.
+The live picture uses WebGPU by default. Select `?renderer=webgl2` to use
+WebGL2. The console and CPU rendering also work without a GPU.
 
 ## A first layout
 
@@ -272,7 +279,7 @@ window.four.scene                                      // the Scene instance
 In live mode (the viewer of the MCP server, `?live=`) `window.four.exec(input)` runs the batch
 on the server and returns a Promise of the reply, and the status line shows the server's revision.
 
-`snapshot()` throws when WebGPU is not available.
+`snapshot()` throws while the selected renderer is unavailable.
 
 ## Library use
 

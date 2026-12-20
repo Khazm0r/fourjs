@@ -1,4 +1,4 @@
-import { Scene } from '../scene';
+import { isInitial, Scene } from '../scene';
 import { exec, diffNodes } from '../lang';
 import { Renderer } from '../render/renderer';
 import { version as VERSION } from '../../package.json';
@@ -12,7 +12,7 @@ declare global {
       scene: Scene;
       /** Runs a command batch and returns the plain-text reply; in live mode on the server, as a Promise. */
       exec: (input: string) => string | Promise<string>;
-      /** Renders and returns a PNG data URL. Throws when WebGPU is not available. */
+      /** Renders and returns a PNG data URL. Throws when the selected renderer is unavailable. */
       snapshot: () => string;
     };
   }
@@ -57,10 +57,13 @@ let activeEdit: HTMLButtonElement | undefined;
 // Live mode: `?live=1` mirrors the scene of the MCP server that serves this page,
 // `?live=http://127.0.0.1:4400` that of a server elsewhere. Console input then goes
 // to the server, so a person and an agent edit the same scene.
-const liveParam = new URLSearchParams(location.search).get('live');
+const params = new URLSearchParams(location.search);
+const liveParam = params.get('live');
 const live = liveParam === null ? undefined : /^https?:/.test(liveParam) ? liveParam.replace(/\/$/, '') : '';
 
-let renderer: Renderer | undefined;
+const webgl = params.get('renderer') === 'webgl2';
+const backend = webgl ? 'WebGL2' : 'WebGPU';
+let renderer: Pick<Renderer, 'render' | 'snapshot' | 'destroy'> | undefined;
 
 function appendLines(parent: HTMLElement, text: string, kind: 'in' | 'out'): void {
   for (const line of text.split('\n')) {
@@ -117,9 +120,13 @@ function replaceScene(lines: string[]): string {
 }
 
 /** Replacing an example takes one undo step. Keep large recipes folded in the log. */
-function loadExample(id: string): void {
+function loadExample(id: string, initialPlan?: string): void {
   const example = recipes[id]!;
-  const reply = replaceScene([example.source]);
+  // Only the first WebGL2 clock can use the prepared initial revision.
+  // Its log, compact action and later switches all use the editable source.
+  const reply = initialPlan && id === 'aurelia' && isInitial(scene)
+    ? exec(scene, initialPlan, { cache: false })
+    : replaceScene([example.source]);
   if (!reply.startsWith('ok ')) {
     show(example.title, reply);
     return;
@@ -268,23 +275,21 @@ window.four = {
   scene,
   exec: (s: string) => (live === undefined ? exec(scene, s, frame()) : send(s)),
   snapshot: () => {
-    if (!renderer) throw new Error('WebGPU not available');
+    if (!renderer) throw new Error(`${backend} not available`);
     return renderer.snapshot();
   },
 };
 
-// Request WebGPU before parsing the initial example. Device negotiation
-// can proceed while the editable scene is being built.
-const opening = Renderer.create(canvas, scene, now);
 let closed = false;
 window.addEventListener('pagehide', event => {
   if (event.persisted) return;
   closed = true;
   renderer?.destroy();
-  Renderer.releaseIdleResources();
+  renderer = undefined;
+  if (!webgl) Renderer.releaseIdleResources();
 });
 
-if (live === undefined) {
+function startExamples(initialPlan?: string) {
   buttons.push(...examples.querySelectorAll<HTMLButtonElement>('button[data-example]'));
   examples.hidden = false;
   compact.hidden = false;
@@ -294,8 +299,20 @@ if (live === undefined) {
   undo.hidden = false;
   undo.addEventListener('click', () => run('undo'));
   for (const button of buttons) button.addEventListener('click', () => loadExample(button.dataset['example']!));
-  const requested = new URLSearchParams(location.search).get('example') ?? 'starter';
-  loadExample(Object.hasOwn(recipes, requested) ? requested : 'starter');
+  const requested = params.get('example') ?? 'starter';
+  if (isInitial(scene)) loadExample(Object.hasOwn(recipes, requested) ? requested : 'starter', initialPlan);
+}
+
+// Request WebGPU before parsing the default scene. Load the alternative
+// backend and its prepared clock only when explicitly selected.
+const opening = webgl ? import('./webgl').then(({ webglView, aureliaPlan }) => {
+  if (closed) return;
+  if (live === undefined) startExamples(aureliaPlan);
+  return webglView(canvas, scene, now, unavailable);
+}) : Renderer.create(canvas, scene, now);
+
+if (live === undefined) {
+  if (!webgl) startExamples();
 } else {
   const events = new EventSource(`${live}/events?aspect=${frame().aspect.toFixed(4)}`);
   // The stream reconnects with the address built at page load, so say the present shape each time it opens.
@@ -321,26 +338,29 @@ if (live === undefined) {
 }
 updateStatus();
 
-opening.then(
-  (r) => {
-    if (closed) {
-      r.destroy();
-      Renderer.releaseIdleResources();
-      return;
-    }
-    renderer = r;
-    r.render();
-  },
-  (e: unknown) => {
-    console.warn('four.js: renderer unavailable:', e);
-    canvas.remove();
-    const notice = document.createElement('div');
-    notice.className = 'notice';
-    const head = document.createElement('strong');
-    head.textContent = 'WebGPU is not available in this browser';
-    const body = document.createElement('span');
-    body.textContent = 'The console still works: the scene can be edited and queried without a picture.';
-    notice.append(head, body);
-    stage.append(notice);
-  },
-);
+function unavailable(e: unknown) {
+  if (closed) return;
+  renderer?.destroy();
+  renderer = undefined;
+  console.warn('four.js: renderer unavailable:', e);
+  canvas.remove();
+  const notice = document.createElement('div');
+  notice.className = 'notice';
+  const head = document.createElement('strong');
+  head.textContent = `${backend} is not available in this browser`;
+  const body = document.createElement('span');
+  body.textContent = 'You can still use the console to edit and query the scene.';
+  notice.append(head, body);
+  stage.append(notice);
+}
+
+opening.then(r => {
+  if (!r) return;
+  if (closed) {
+    r.destroy();
+    if (!webgl) Renderer.releaseIdleResources();
+    return;
+  }
+  renderer = r;
+  r.render();
+}).catch(unavailable);

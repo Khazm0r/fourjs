@@ -1,5 +1,9 @@
 # Faster scene startup
 
+For the newer standalone text format and the optional WebGL2 path see
+[scene plans](scene-plans.md). The measurements below document the earlier
+WebGPU startup changes.
+
 The startup work builds on [0.5.0](https://github.com/Khazm0r/fourjs/commit/e8568c2a190e39a4bf444b38afe57cafb385bbb8).
 It changes scene assembly and GPU setup. It retains the existing command
 language, editable node IDs, camera, animation, geometry and shader quality.

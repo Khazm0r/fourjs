@@ -5,7 +5,8 @@ import type { World } from './world';
 import { LAYOUTS, MAX_PLACEMENTS } from './layout';
 import { expandProps, LAYOUT_FIELDS, shortProp } from './shorthand';
 import { assemble } from './assembly';
-import { draftEdits, isInitial, replayInitial, type Scene } from './scene';
+import { adoptInitial, draftEdits, isInitial, replayInitial, type Scene } from './scene';
+import { decodePlan, PLAN_PREFIX } from './plan';
 import { MESH_TYPES, TYPES, TYPE_NOTES, formatDefault, formatNum, formatValue, suggest } from './schema';
 import { bounds, childIndex, descendants, solidIds } from './query';
 import { pick, view } from './look';
@@ -448,6 +449,16 @@ export function clearSceneCache(): void { initial = undefined; }
 /** Runs a batch of statements against the scene and returns the reply text (spec section 2). */
 export function exec(scene: Scene | World, input: string, options: ExecOptions = {}): string {
   if ('exec' in scene) return scene.exec(input);
+  if (input.startsWith(PLAN_PREFIX)) {
+    if (!isInitial(scene)) return 'err L1 plan requires an empty scene';
+    let nodes: Map<string, SceneNode>;
+    try {
+      nodes = decodePlan(input.slice(PLAN_PREFIX.length).trimEnd());
+    } catch (e) {
+      return 'err L1 invalid plan: ' + (e as Error).message;
+    }
+    return `ok r${scene[adoptInitial](nodes)}`;
+  }
   const aspect = options.aspect !== undefined && Number.isFinite(options.aspect) && options.aspect > 0 ? options.aspect : 16 / 9;
   const library = options.library;
   const reusable = options.cache !== false && isInitial(scene) && input.length + (library?.length ?? 0) <= 65536;

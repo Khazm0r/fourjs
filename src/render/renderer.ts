@@ -21,11 +21,11 @@ const G_PARAMS = 20;
 const G_LIGHTS = 24;
 const LIGHT_FLOATS = 8; // 32-byte stride
 const G_SHADOW = G_LIGHTS + MAX_LIGHTS * LIGHT_FLOATS;
-const GLOBALS_FLOATS = G_SHADOW + 16;
+export const GLOBALS_FLOATS = G_SHADOW + 16;
 export const GLOBALS_BYTES = GLOBALS_FLOATS * 4;
-const FRAME_BYTES = GLOBALS_BYTES + MAX_JOINTS * JOINT_FLOATS * 4;
+export const FRAME_BYTES = GLOBALS_BYTES + MAX_JOINTS * JOINT_FLOATS * 4;
 
-const SHADOW_SIZE = 2048;
+export const SHADOW_SIZE = 2048;
 const SHADOW_FORMAT: GPUTextureFormat = 'depth32float';
 
 interface MeshBuffers {
@@ -49,7 +49,7 @@ export function shadowFit(nodes: Nodes): { centre: Vec3; r: number } | null {
   return fitSphere(box);
 }
 
-function fitSphere(box: Bounds | null): { centre: Vec3; r: number } | null {
+export function fitSphere(box: Bounds | null): { centre: Vec3; r: number } | null {
   if (!box) return null;
   const centre: Vec3 = [(box.min[0] + box.max[0]) / 2, (box.min[1] + box.max[1]) / 2, (box.min[2] + box.max[2]) / 2];
   const half = Math.hypot(box.max[0] - box.min[0], box.max[1] - box.min[1], box.max[2] - box.min[2]) / 2;
@@ -83,6 +83,31 @@ export function shadowProjection(
   reach = Math.min(reach, r * SHADOW_MAX_DEPTH);
   const sunEye: Vec3 = [centre[0] + towardsSun[0] * reach, centre[1] + towardsSun[1] * reach, centre[2] + towardsSun[2] * reach];
   return { viewProj: multiply(ortho(-r, r, -r, r, 0, reach + r), lookAt(sunEye, centre)), texel: (2 * r) / SHADOW_SIZE };
+}
+
+/** Shared camera, light and shadow data, followed by the motion palette. */
+export function writeGlobals(g: Float32Array, nodes: Nodes, ambient: number, aspect: number,
+  lamps: readonly Light[], shadowSlot: number): void {
+  g.fill(0, 0, GLOBALS_FLOATS);
+  const { eye, target, fov, minAspect, near, far } = cameraPose(nodes);
+  g.set(multiply(perspective(fov, aspect, near, far, minAspect), lookAt(eye, target)), G_VIEW_PROJ);
+  g.set(eye, G_CAM_POS);
+  g[G_PARAMS] = ambient;
+  g[G_PARAMS + 1] = lamps.length;
+  g[G_PARAMS + 2] = shadowSlot;
+  lamps.forEach((lamp, i) => {
+    const offset = G_LIGHTS + i * LIGHT_FLOATS;
+    g.set(lamp.v, offset);
+    g[offset + 3] = lamp.point ? 1 : 0;
+    g.set(lamp.color, offset + 4);
+  });
+}
+
+export function writeShadow(g: Float32Array, fit: { centre: Vec3; r: number }, sun: Vec3, casters: Bounds | null) {
+  const { viewProj, texel } = shadowProjection(fit, sun, casters);
+  g.set(viewProj, G_SHADOW);
+  g[G_PARAMS + 3] = texel;
+  return viewProj;
 }
 
 const canvases = new WeakSet<HTMLCanvasElement>();
@@ -351,15 +376,13 @@ export class Renderer {
       bg = this.fixedView.bg;
     } else {
       const props = resolve(nodes.get('scene')!);
-      this.writeGlobals(nodes, props['ambient'] as number, aspect, lamps, active);
+      writeGlobals(this.globalsData, nodes, props['ambient'] as number, aspect, lamps, active);
       bg = colorToSrgb(props['bg'] as string);
       if (this.motion.staticView) this.fixedView = { lamps, aspect, bg, shadowSlot: active };
     }
     let updateShadow = false;
     if (fit) {
-      const { viewProj, texel } = shadowProjection(fit, lamps[shadowSlot]!.v, instances.casters);
-      this.globalsData.set(viewProj, G_SHADOW);
-      this.globalsData[G_PARAMS + 3] = texel;
+      const viewProj = writeShadow(this.globalsData, fit, lamps[shadowSlot]!.v, instances.casters);
       const previous = this.shadowMatrix;
       updateShadow = !previous || viewProj.some((v, i) => v !== previous[i]);
       this.shadowMatrix = viewProj;
@@ -561,20 +584,4 @@ export class Renderer {
     }
   }
 
-  private writeGlobals(nodes: Nodes, ambient: number, aspect: number, lamps: readonly Light[], shadowSlot: number): void {
-    const g = this.globalsData;
-    g.fill(0, 0, GLOBALS_FLOATS);
-    const { eye, target, fov, minAspect, near, far } = cameraPose(nodes);
-    g.set(multiply(perspective(fov, aspect, near, far, minAspect), lookAt(eye, target)), G_VIEW_PROJ);
-    g.set(eye, G_CAM_POS);
-    g[G_PARAMS] = ambient;
-    g[G_PARAMS + 1] = lamps.length;
-    g[G_PARAMS + 2] = shadowSlot;
-    lamps.forEach((lamp, i) => {
-      const offset = G_LIGHTS + i * LIGHT_FLOATS;
-      g.set(lamp.v, offset);
-      g[offset + 3] = lamp.point ? 1 : 0;
-      g.set(lamp.color, offset + 4);
-    });
-  }
 }

@@ -1,7 +1,10 @@
 // The four.js command language (spec section 2): parse a batch, apply it atomically, print terse replies.
 
 import type { LayoutName, Nodes, NodeType, Op, PropSpec, Raw, SceneNode } from './types';
+import type { World } from './world';
 import { LAYOUTS, MAX_PLACEMENTS } from './layout';
+import { expandProps, LAYOUT_FIELDS, shortProp } from './shorthand';
+import { assemble } from './assembly';
 import { draftEdits, type Scene } from './scene';
 import { MESH_TYPES, TYPES, TYPE_NOTES, formatDefault, formatNum, formatValue, suggest } from './schema';
 import { bounds, childIndex, descendants, solidIds } from './query';
@@ -10,6 +13,8 @@ import { animate } from './anim';
 import { checkScene, distanceBetween, nearest, type CheckKind, type CheckOptions, type Measurement } from './spatial';
 
 export interface ExecOptions {
+  /** Shared batch-local part and material definitions (def and mat lines). */
+  library?: string;
   /** Width / height for fitting cameras, picking, viewing and visibility checks. Default 16:9. */
   aspect?: number;
   /**
@@ -218,11 +223,16 @@ function splitIds(tokens: readonly string[]): string[] {
 }
 
 const HELP: Readonly<Record<string, string>> = {
+  mat: 'mat name #rgb [metal=0..1] [rough=0..1] then box 2 &name. Batch-local, including library declarations.',
+  metric: 'metric enables millimetre rows. b100/50/30#dda855y200, c100/20&brass, s80#ffdd88. gR8 repeats around Y, l stacks. name:y500 enters a group, : returns to root. endmetric exits. See docs/metric.md.',
   prefab: 'prefab id hides a mesh/group as a template. prefab name source makes a detached template. +id ^name creates an independent copy.',
-  grid: 'grid id columns,rows [step=dx,dz]  X first, default step=1,1',
-  repeat: 'repeat id count=n [step=x,y,z]  offsets from source, also x,z or x alone, default 1,0,0',
-  circle: 'circle id count=n radius=r [center=x,z start=degrees face=in|out|none]  from +X towards +Z',
-  scatter: 'scatter id count=n area=w,d [spacing=0 seed=1 center=x,z yaw=0 scale=min..max palette=red,green part=child]  minimum XZ pivot gap, yaw variation in degrees 0..360',
+  short: 'box|plane|prism|wedge size, sphere r, cylinder|cone r h. #rgb|#rrggbb color, @x,y,z position, x2 y.5 z-1 ry90 sx2. +id anim target prop from to dur [loop ease delay], x=pos.x ry=rot.y sx=scale.x etc. Named tails allowed.',
+  grid: 'grid id columns,rows [dx,dz] [mask=even|odd palette=red,blue part=child grow=0 rows=a,b]  X first, step=1,1. Mask and palette use column+row from 0. Grow changes centred row width. Optional row ids replace prefix, e.g. a,a_1 then b,b_1.',
+  repeat: 'repeat id n [step turn] or count=n step=x,y,z turn=degrees. Default +1 X. Add yaw per copy. Vary height with dh=delta or heights=h1,h2,... and align=center|top|base.',
+  circle: 'circle id n radius [in|out|none] or count=n radius=r face=in. center=x,z start=degrees arc=360. +X towards +Z. Partial arcs include both ends.',
+  patterns: 'Omit +id for _0,_1... Append *n [step] [hDelta top|base], *nx,nz or *nx,ny,nz [spacing], arc n r [in|out] (180 degrees), heights 2531 or heights 2,5,3,1. Before layout: rx~[from:]to[/seconds] pingpong. Example: box 3 .2 .1 #4ac rx~60/2 *8 y.3',
+  def: 'def name param ... | group or stack | mesh ... | mesh ...  then name value ... [transforms] in this batch. Use numeric or hex arguments as $param. Example: def pin c | stack | cylinder .2 1 | sphere .3 $c; pin #fac x2',
+  scatter: 'scatter id count=n area=w,d [spacing=0 seed=1 center=x,z yaw=0 scale=min..max palette=red,green part=child]  or scatter id n w,d. Minimum XZ pivot gap, yaw variation in degrees 0..360',
   path: 'path id points=x,z|x,z|... [count=n or spacing=d] [face=forward]  x,y,z also works. Default one per point. Count spans both ends.',
   check: 'check [collisions|floating|visibility|all] [ids] [ground=0 tolerance=.0001 limit=50]  visible solids, contacts allowed. Height above supports or ground. Visibility names occluders. clear if none.',
   distance: 'distance a b  d=world pivot distance, gap=closest visible surfaces of both subtrees in metres',
@@ -237,11 +247,17 @@ function layoutOp(cmd: LayoutName, args: string[], errors: string[]): Op | undef
   }
   const positional = rest.filter((v) => !v.includes('='));
   const props = parseProps(rest.filter((v) => v.includes('=')), errors);
-  if (positional.length) {
-    const key = cmd === 'path' ? 'points' : 'count';
-    if (key in props) errors.push(`duplicate ${key}`);
-    if (key === 'count' && positional.length > 1) errors.push(`unexpected '${positional[1]}'`);
-    props[key] = positional.join('|');
+  if (cmd === 'path' && positional.length) {
+    if ('points' in props) errors.push('duplicate points');
+    props['points'] = positional.join('|');
+  } else if (cmd !== 'path') {
+    const fields = LAYOUT_FIELDS[cmd];
+    for (const [i, value] of positional.entries()) {
+      const key = fields[i];
+      if (!key) errors.push(`unexpected '${value}'`);
+      else if (key in props) errors.push(`duplicate ${key}`);
+      else props[key] = value;
+    }
   }
   return { op: cmd, id, props };
 }
@@ -275,7 +291,7 @@ function helpText(full = false): string {
     'xz=x,z keeps height | bottom=y rests on y | on=id rests on top, centred unless positioned | =cam fit=all|id',
     layouts,
     ...(full ? Object.values(HELP) : [
-      'grid repeat circle path scatter prefab | check collisions|floating|visibility | distance a b | nearest id [by=gap]',
+      'help short | help patterns | help def | grid repeat circle path scatter prefab | check collisions|floating|visibility | distance a b | nearest id [by=gap]',
       `types ${Object.keys(TYPES).join(' ')} (scene set only)`,
     ]),
     'num -.5 | vec 1,2,3 or 2 for all, pos.y=2 | color #rgb #rrggbb or name | bool 1 0 | ref id or none',
@@ -420,9 +436,8 @@ function runQuery(scene: Scene, q: Query, out: string[], aspect: number, time: n
 }
 
 /** Runs a batch of statements against the scene and returns the reply text (spec section 2). */
-import { World } from './world';
 export function exec(scene: Scene | World, input: string, options: ExecOptions = {}): string {
-  if (scene instanceof World) return scene.exec(input);
+  if ('exec' in scene) return scene.exec(input);
   const aspect = options.aspect !== undefined && Number.isFinite(options.aspect) && options.aspect > 0 ? options.aspect : 16 / 9;
   const time = options.time !== undefined && Number.isFinite(options.time) && options.time > 0 ? options.time : 0;
   const stmts = input
@@ -431,7 +446,7 @@ export function exec(scene: Scene | World, input: string, options: ExecOptions =
     .filter((s) => s !== '');
   if (stmts.length === 0) return '';
 
-  const problems: Problem[] = [];
+  const { lines, errors: problems } = assemble(stmts, scene.nodes, COMMANDS, options.library);
   /** Problems in query lines. They are reported, but do not stop the edits of the batch. */
   const soft: Problem[] = [];
   const ops: Op[] = [];
@@ -448,8 +463,7 @@ export function exec(scene: Scene | World, input: string, options: ExecOptions =
   /** Bad tokens of edit lines whose other props are still checked, so one reply names every problem of the line. */
   const parsed = new Map<number, string>();
 
-  stmts.forEach((stmt, i) => {
-    const line = i + 1;
+  lines.forEach(({ text: stmt, line, internal }) => {
     const errs: string[] = [];
     let isQuery = false;
     const sigil = stmt.charAt(0);
@@ -463,7 +477,7 @@ export function exec(scene: Scene | World, input: string, options: ExecOptions =
         const slash = path === undefined ? -1 : path.lastIndexOf('/');
         const id = path === undefined ? undefined : path.slice(slash + 1);
         const parent = path === undefined || slash < 0 ? undefined : path.slice(0, slash);
-        const implicit = second !== undefined && second.includes('=');
+        const implicit = second !== undefined && (second.includes('=') || shortProp(second) !== undefined);
         if (id === undefined || id === '' || id.includes('=') || parent === '' || second === undefined) {
           errs.push('expected +id type');
         } else if (second === '^') {
@@ -471,7 +485,8 @@ export function exec(scene: Scene | World, input: string, options: ExecOptions =
         } else if (implicit && lastAdd === undefined) {
           errs.push('expected +id type');
         } else {
-          const props = parseProps(tokens.slice(implicit ? 1 : 2), errs);
+          const type = implicit || second.startsWith('^') ? undefined : second;
+          const props = parseProps(expandProps(type, tokens.slice(implicit ? 1 : 2), errs), errs);
           const place: Record<string, Raw> = {};
           for (const key of Object.keys(PLACED_BY)) {
             const own = (PLACED_BY[key] as readonly string[]).some((k) => k in props);
@@ -484,7 +499,7 @@ export function exec(scene: Scene | World, input: string, options: ExecOptions =
             if (implicit && !placed && 'on' in place && k in lastPlace) props[k] = lastPlace[k] as Raw;
             if ('on' in place && k in props) place[k] = props[k] as Raw;
           }
-          lastPlace = place;
+          if (!internal) lastPlace = place;
           const all = parent === undefined ? props : { parent, ...props };
           if (implicit) mine.push({ op: 'add', id, like: lastAdd as string, props: all });
           else if (second.startsWith('^')) mine.push({ op: 'add', id, like: second.slice(1), props: all });
@@ -495,7 +510,7 @@ export function exec(scene: Scene | World, input: string, options: ExecOptions =
             noteFailure(id, line);
             lastPlace = {};
           }
-          lastAdd = id;
+          if (!internal) lastAdd = id;
         }
       } else if (sigil === '=') {
         const first = tokens[0];
@@ -503,7 +518,7 @@ export function exec(scene: Scene | World, input: string, options: ExecOptions =
         if (ids.length === 0) errs.push('expected =id key=value');
         else if (tokens.length < 2) errs.push(`expected key=value after '${first}'`);
         else {
-          const props = parseProps(tokens.slice(1), errs);
+          const props = parseProps(expandProps(undefined, tokens.slice(1), errs), errs);
           if (errs.length === 0 || Object.keys(props).length > 0) for (const id of ids) mine.push({ op: 'set', id, props });
         }
       } else {

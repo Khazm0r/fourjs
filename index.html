@@ -3,6 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
     <title>four.js</title>
     <link rel="stylesheet" href="/src/demo/style.css" />
   </head>
@@ -17,13 +18,16 @@
       <aside class="console">
         <header class="console-head">
           <span class="title">four.js <span id="version"></span></span>
-          <a href="?world" style="color:inherit">Highlands ↗</a><span class="hint">type <code>help</code> for the grammar</span>
+          <a href="?world=alpine" style="color:inherit">World editor ↗</a><a href="?world" style="color:inherit">Highlands ↗</a>
         </header>
         <nav class="examples" id="examples" aria-label="Example scenes" hidden>
           <button type="button" data-example="starter">Starter</button>
+          <button type="button" data-example="pavilion">Pavilion</button>
           <button type="button" data-example="bay">Beacon Bay</button>
           <button type="button" data-example="forest">Forest</button>
           <button type="button" data-example="checks">Checks</button>
+          <button type="button" data-example="stairs">Spiral</button>
+          <button type="button" data-example="aurelia">Aurelia · Astronomical clock</button>
         </nav>
         <div class="log" id="log" role="log" aria-live="polite"></div>
         <form class="entry" id="entry">
@@ -34,11 +38,12 @@
             autocomplete="off"
             autocapitalize="off"
             aria-label="Command input"
-            placeholder="+crate box pos=0,.5,0 color=brown"
+            placeholder="+crate box 2,1,1 y.5 #853"
           ></textarea>
           <div class="entry-row">
             <button type="button" id="undo" title="Undo the last edit or scene switch" hidden>Undo</button>
-            <span class="hint">Ctrl+Enter to run</span>
+            <button type="button" id="compact" title="Shorten input and verify it without running it on the live scene" hidden>Compact</button>
+            <span class="hint" id="entry-hint" aria-live="polite">Ctrl+Enter to run</span>
             <button type="submit" id="run">Run</button>
           </div>
         </form>

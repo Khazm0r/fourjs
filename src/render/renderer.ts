@@ -3,11 +3,11 @@ import type { Scene } from '../scene';
 import type { Mat4, Vec3 } from '../math';
 import { lookAt, multiply, ortho, perspective } from '../math';
 import { MESH_TYPES, colorToSrgb, resolve } from '../schema';
-import { animationFrame } from '../anim';
+import { JOINT_FLOATS, MAX_JOINTS, MotionPlan } from './motion';
 import { cameraPose, lights, type Light } from '../frame';
 import { geometryFor } from '../geometry';
 import { bounds, isVisible, solidIds } from '../query';
-import { INSTANCE_FLOATS, instanceLayout, packInstances, type Batch, type Instances } from './instances';
+import { INSTANCE_FLOATS, instanceLayout, type Batch, type Instances } from './instances';
 import { MAX_LIGHTS, SHADER, SHADOW_SHADER } from './shader';
 
 const SAMPLE_COUNT = 4;
@@ -22,6 +22,7 @@ const LIGHT_FLOATS = 8; // 32-byte stride
 const G_SHADOW = G_LIGHTS + MAX_LIGHTS * LIGHT_FLOATS;
 const GLOBALS_FLOATS = G_SHADOW + 16;
 export const GLOBALS_BYTES = GLOBALS_FLOATS * 4;
+const FRAME_BYTES = GLOBALS_BYTES + MAX_JOINTS * JOINT_FLOATS * 4;
 
 const SHADOW_SIZE = 2048;
 const SHADOW_FORMAT: GPUTextureFormat = 'depth32float';
@@ -108,22 +109,25 @@ export class Renderer {
     return new Renderer(canvas, scene, device, context, format, now ?? (() => (performance.now() - start) / 1000));
   }
 
-  private readonly pipeline: GPURenderPipeline;
+  private pipeline!: GPURenderPipeline;
   /** The same pass for mirrored meshes, whose front faces are clockwise. */
-  private readonly mirrorPipeline: GPURenderPipeline;
+  private mirrorPipeline!: GPURenderPipeline;
+  private readonly mainPipeline: (front: GPUFrontFace, lightCount: number, pointMask: number) => GPURenderPipeline;
+  private lightKey = -1;
   private readonly globalsBuffer: GPUBuffer;
   private readonly globalsGroup: GPUBindGroup;
-  private readonly globalsData = new Float32Array(GLOBALS_FLOATS);
+  private readonly globalsData = new Float32Array(FRAME_BYTES / 4);
   private readonly shadowPipeline: GPURenderPipeline;
   private readonly shadowTexture: GPUTexture;
   private readonly shadowView: GPUTextureView;
-  private readonly shadowBuffer: GPUBuffer;
   private readonly shadowGroup: GPUBindGroup;
   private readonly meshes = new Map<MeshType, MeshBuffers>();
-  private instanceSource?: Nodes;
+  private motion?: MotionPlan;
   private instances?: Instances;
   private instanceBuffer: GPUBuffer | null = null;
   private shadowMatrix?: Mat4;
+  private fixedView?: { lamps: Light[]; aspect: number; bg: Vec3; shadowSlot: number };
+  private draws?: { batches: Batch[]; main?: GPURenderBundle; shadow?: GPURenderBundle };
 
   private colorTarget: GPUTexture | null = null;
   private depthTarget: GPUTexture | null = null;
@@ -148,18 +152,18 @@ export class Renderer {
         {
           binding: 0,
           visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-          buffer: { type: 'uniform', minBindingSize: GLOBALS_BYTES },
+          buffer: { type: 'uniform', minBindingSize: FRAME_BYTES },
         },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
       ],
     });
     const shadowLayout = device.createBindGroupLayout({
-      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform', minBindingSize: 64 } }],
+      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform', minBindingSize: FRAME_BYTES } }],
     });
     const module = device.createShaderModule({ code: SHADER });
     const layout = device.createPipelineLayout({ bindGroupLayouts: [globalsLayout] });
-    const mainPipeline = (frontFace: GPUFrontFace): GPURenderPipeline =>
+    this.mainPipeline = (frontFace, lightCount, pointMask) =>
       device.createRenderPipeline({
         layout,
         vertex: {
@@ -176,16 +180,14 @@ export class Renderer {
             instanceLayout(false),
           ],
         },
-        fragment: { module, entryPoint: 'fs', targets: [{ format }] },
+        fragment: { module, entryPoint: 'fs', targets: [{ format }], constants: { lightCount, pointMask } },
         primitive: { topology: 'triangle-list', frontFace, cullMode: 'back' },
         depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: true, depthCompare: 'less' },
         multisample: { count: SAMPLE_COUNT },
       });
-    this.pipeline = mainPipeline('ccw');
-    this.mirrorPipeline = mainPipeline('cw');
 
     this.globalsBuffer = device.createBuffer({
-      size: GLOBALS_BYTES,
+      size: FRAME_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this.shadowTexture = device.createTexture({
@@ -226,10 +228,9 @@ export class Renderer {
         depthBiasSlopeScale: 2,
       },
     });
-    this.shadowBuffer = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.shadowGroup = device.createBindGroup({
       layout: shadowLayout,
-      entries: [{ binding: 0, resource: { buffer: this.shadowBuffer } }],
+      entries: [{ binding: 0, resource: { buffer: this.globalsBuffer } }],
     });
 
     for (const type of MESH_TYPES) this.meshes.set(type, this.createMesh(type));
@@ -252,14 +253,31 @@ export class Renderer {
     const depthView = this.depthView;
     if (!colorView || !depthView) return;
 
-    const { nodes, meshes, moving } = animationFrame(this.scene.nodes, this.now());
+    if (this.motion?.source !== this.scene.nodes) {
+      this.motion = new MotionPlan(this.scene.nodes);
+      this.instanceReady = false;
+      this.fixedView = undefined;
+    }
+    const { nodes, moving } = this.motion.sample(this.now());
     if (moving) this.requestFrame();
-    const sceneProps = resolve(nodes.get('scene')!);
-    const lamps = lights(nodes);
+    const aspect = canvas.width / canvas.height;
+    const lamps = this.fixedView?.lamps ?? lights(nodes);
+    this.prepareLights(lamps);
     const shadowSlot = lamps.findIndex((l) => l.shadow);
-    const instances = this.prepareInstances(meshes, shadowSlot >= 0);
+    const instances = this.prepareInstances(nodes, shadowSlot >= 0);
+    const reuse = this.draws?.batches === instances.batches;
+    if (!reuse) this.draws = { batches: instances.batches };
     const fit = fitSphere(instances.solids ?? instances.casters);
-    this.writeGlobals(nodes, sceneProps['ambient'] as number, canvas.width / canvas.height, lamps, fit ? shadowSlot : -1);
+    const active = fit ? shadowSlot : -1;
+    let bg: Vec3;
+    if (this.fixedView?.aspect === aspect && this.fixedView.shadowSlot === active) {
+      bg = this.fixedView.bg;
+    } else {
+      const props = resolve(nodes.get('scene')!);
+      this.writeGlobals(nodes, props['ambient'] as number, aspect, lamps, active);
+      bg = colorToSrgb(props['bg'] as string);
+      if (this.motion.staticView) this.fixedView = { lamps, aspect, bg, shadowSlot: active };
+    }
     let updateShadow = false;
     if (fit) {
       const { viewProj, texel } = shadowProjection(fit, lamps[shadowSlot]!.v, instances.casters);
@@ -270,11 +288,10 @@ export class Renderer {
       this.shadowMatrix = viewProj;
     }
 
-    device.queue.writeBuffer(this.globalsBuffer, 0, this.globalsData);
-    const bg = colorToSrgb(sceneProps['bg'] as string);
+    // Both passes consume the same camera, shadow and motion uniforms.
+    device.queue.writeBuffer(this.globalsBuffer, 0, this.globalsData, 0, GLOBALS_FLOATS + this.motion.paletteFloats);
     const encoder = device.createCommandEncoder();
     if (updateShadow) {
-      device.queue.writeBuffer(this.shadowBuffer, 0, this.globalsData, G_SHADOW, 16);
       const shadowPass = encoder.beginRenderPass({
         colorAttachments: [],
         depthStencilAttachment: {
@@ -284,8 +301,7 @@ export class Renderer {
           depthStoreOp: 'store',
         },
       });
-      shadowPass.setBindGroup(0, this.shadowGroup);
-      this.drawBatches(shadowPass, instances.batches, true);
+      this.submitDraws(shadowPass, true, reuse);
       shadowPass.end();
     }
     const pass = encoder.beginRenderPass({
@@ -305,8 +321,7 @@ export class Renderer {
         depthStoreOp: 'discard',
       },
     });
-    pass.setBindGroup(0, this.globalsGroup);
-    this.drawBatches(pass, instances.batches, false);
+    this.submitDraws(pass, false, reuse);
     pass.end();
     device.queue.submit([encoder.finish()]);
   }
@@ -328,9 +343,9 @@ export class Renderer {
     this.depthTarget?.destroy();
     this.instanceBuffer?.destroy();
     this.instances = undefined;
-    this.instanceSource = undefined;
+    this.draws = undefined;
+    this.motion = undefined;
     this.globalsBuffer.destroy();
-    this.shadowBuffer.destroy();
     this.shadowTexture.destroy();
     for (const mesh of this.meshes.values()) {
       mesh.vertex.destroy();
@@ -403,12 +418,27 @@ export class Renderer {
     return { vertex, index, indexCount: geometry.indices.length };
   }
 
-  /** Scene edits, undo/redo and animated meshes supply a different map.
-   * Resizing, snapshots and camera-only motion reuse the previous upload. */
-  private prepareInstances(source: Nodes, shadows: boolean): Instances {
-    if (this.instanceSource === source && this.instances) return this.instances;
+  private instanceReady = false;
+
+  /** Edits and undo/redo replace the revision. Between them only animated
+   * spans of the persistent instance buffer need a new upload. */
+  private prepareInstances(sampled: Nodes, shadows: boolean): Instances {
+    const motion = this.motion!;
+    if (this.instanceReady && this.instances) {
+      if (motion.update(this.instances, sampled)) {
+        this.shadowMatrix = undefined;
+        if (motion.paletteFloats) return this.instances;
+        for (const range of motion.ranges) {
+          const offset = range.first * INSTANCE_FLOATS;
+          this.device.queue.writeBuffer(this.instanceBuffer!, offset * 4, this.instances.data, offset, range.count * INSTANCE_FLOATS);
+        }
+      }
+      return this.instances;
+    }
     const previous = this.instances?.data ?? new Float32Array(0);
-    const instances = packInstances(source, shadows, previous);
+    const instances = motion.pack(shadows, previous);
+    motion.bindPalette(this.globalsData.subarray(GLOBALS_FLOATS));
+    motion.update(instances, sampled);
     if (instances.data !== previous) {
       this.instanceBuffer?.destroy();
       this.instanceBuffer = this.device.createBuffer({
@@ -420,13 +450,46 @@ export class Renderer {
       this.device.queue.writeBuffer(this.instanceBuffer!, 0, instances.data, 0, instances.count * INSTANCE_FLOATS);
     }
     this.shadowMatrix = undefined;
-    this.instanceSource = source;
+    this.instanceReady = true;
     this.instances = instances;
     return instances;
   }
 
-  private drawBatches(pass: GPURenderPassEncoder, batches: readonly Batch[], shadow: boolean): void {
+  // Specialize the light loop for the current number and kinds of lights.
+  // Position, intensity, color and shadow selection remain per-frame data.
+  private prepareLights(lamps: readonly Light[]) {
+    let mask = 0;
+    for (let i = 0; i < lamps.length; i++) if (lamps[i]!.point) mask |= 1 << i;
+    const key = (lamps.length << MAX_LIGHTS) | mask;
+    if (this.lightKey === key) return;
+    this.pipeline = this.mainPipeline('ccw', lamps.length, mask);
+    this.mirrorPipeline = this.mainPipeline('cw', lamps.length, mask);
+    this.lightKey = key;
+    this.draws = undefined;
+  }
+
+  // Every pack and every winding change produces a new batch array. Within
+  // a run all bindings are stable, even as the palette or instance data
+  // changes. Record only on reuse to avoid work for single-shot scenes.
+  private submitDraws(pass: GPURenderPassEncoder, shadow: boolean, reuse: boolean) {
+    const cache = this.draws!;
+    if (!reuse || !cache.batches.length) return this.drawBatches(pass, cache.batches, shadow);
+    const key = shadow ? 'shadow' : 'main';
+    if (!cache[key]) {
+      const encoder = this.device.createRenderBundleEncoder({
+        colorFormats: shadow ? [] : [this.format],
+        depthStencilFormat: shadow ? SHADOW_FORMAT : DEPTH_FORMAT,
+        sampleCount: shadow ? 1 : SAMPLE_COUNT,
+      });
+      this.drawBatches(encoder, cache.batches, shadow);
+      cache[key] = encoder.finish();
+    }
+    pass.executeBundles([cache[key]]);
+  }
+
+  private drawBatches(pass: GPURenderPassEncoder | GPURenderBundleEncoder, batches: readonly Batch[], shadow: boolean): void {
     if (!this.instanceBuffer || batches.length === 0) return;
+    pass.setBindGroup(0, shadow ? this.shadowGroup : this.globalsGroup);
     pass.setVertexBuffer(1, this.instanceBuffer);
     let pipeline: GPURenderPipeline | undefined;
     let bound: MeshBuffers | undefined;
@@ -448,7 +511,7 @@ export class Renderer {
 
   private writeGlobals(nodes: Nodes, ambient: number, aspect: number, lamps: readonly Light[], shadowSlot: number): void {
     const g = this.globalsData;
-    g.fill(0);
+    g.fill(0, 0, GLOBALS_FLOATS);
     const { eye, target, fov, minAspect, near, far } = cameraPose(nodes);
     g.set(multiply(perspective(fov, aspect, near, far, minAspect), lookAt(eye, target)), G_VIEW_PROJ);
     g.set(eye, G_CAM_POS);

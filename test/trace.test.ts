@@ -15,6 +15,8 @@ function scene(src: string): Scene {
 const pixel = (img: { width: number; data: Uint8Array }, x: number, y: number): number[] =>
   Array.from(img.data.subarray((y * img.width + x) * 3, (y * img.width + x) * 3 + 3));
 
+const byte = (linear: number) => Math.round(255 * (1.055 * linear ** (1 / 2.4) - 0.055));
+
 describe('renderImage', () => {
   it('rejects invalid frame sizes and sample counts before rendering', () => {
     const { nodes } = new Scene();
@@ -31,21 +33,41 @@ describe('renderImage', () => {
   });
 
   it('shades a lit surface as the shader does', () => {
-    // White rough wall facing the camera, sun shining straight at it, no ambient:
-    // linear colour = diffuse 1 * light 0.5 * N.L 1, plus a specular term that is
-    // 0.04 * (n + 8) / 8 with n = 1 at rough 1, so 0.5 + 0.5 * 0.045 = 0.5225.
+    // At normal incidence with unit roughness, GGX contributes F0 / 4.
+    // Diffuse gets the remaining 96% of the light at the dielectric surface.
     const s = scene('+cam camera pos=0,0,5 target=0; +w box size=20,20,1 color=white rough=1; +l light dir=0,0,-1 intensity=.5; =scene ambient=0');
-    const expected = Math.round(255 * Math.pow(0.5225, 1 / 2.2));
-    const p = pixel(renderImage(s.nodes, 9, 9), 4, 4);
-    expect(p[0]).toBeGreaterThanOrEqual(expected - 1);
-    expect(p[0]).toBeLessThanOrEqual(expected + 1);
-    expect(p[1]).toBe(p[0]);
-    expect(p[2]).toBe(p[0]);
+    const expected = byte(.5 * (.96 + .04 / 4 * (1 + .04 * 2.259)));
+    expect(pixel(renderImage(s.nodes, 9, 9, 1), 4, 4)).toEqual([expected, expected, expected]);
+  });
+
+  it('tints metallic highlights without adding diffuse ambient to a conductor', () => {
+    const s = scene('camera 0 0 5; box #f00 metal=1 rough=.5; +l light dir=0,0,-1 intensity=.1; =scene ambient=1');
+    const red = byte(.1 * 4 * (1 + 2.259 / 16));
+    expect(pixel(renderImage(s.nodes, 1, 1, 1), 0, 0)).toEqual([red, 0, 0]);
+    exec(s, '=l intensity=0');
+    expect(pixel(renderImage(s.nodes, 1, 1, 1), 0, 0)).toEqual([0, 0, 0]);
+  });
+
+  it('returns the original dark sRGB channels under unit diffuse ambient', () => {
+    const s = scene('camera 0 0 5; box #010b21; light intensity=0; =scene ambient=1');
+    expect(pixel(renderImage(s.nodes, 1, 1, 1), 0, 0)).toEqual([1, 11, 33]);
+  });
+
+  it('increases dielectric reflectance at grazing incidence and keeps mirror highlights finite', () => {
+    const s = scene('+cam camera 0 0 5 target=0,0,.5; +w box #000 rough=.7; +l light dir=0,0,-1 intensity=.1; =scene ambient=0');
+    const red = () => pixel(renderImage(s.nodes, 1, 1, 1), 0, 0)[0]!;
+    const front = red();
+    exec(s, '=cam pos=4,0,2; =l dir=4,0,-1.5');
+    expect(red()).toBeGreaterThan(front * 2);
+    exec(s, '=w rough=0');
+    expect(red()).toBe(255);
+    exec(s, '=l kind=point pos=0,0,.5');
+    expect(red()).toBe(0);
   });
 
   it('leaves a surface facing away from the light at ambient level', () => {
     const s = scene('+cam camera pos=0,0,5 target=0; +w box size=20,20,1 color=white; +l light dir=0,0,1; =scene ambient=.2');
-    const expected = Math.round(255 * Math.pow(0.2, 1 / 2.2));
+    const expected = byte(0.2);
     expect(pixel(renderImage(s.nodes, 9, 9), 4, 4)[0]).toBe(expected);
   });
 
@@ -91,7 +113,7 @@ describe('encodePng', () => {
 describe('shadows', () => {
   // Camera straight above a white floor, sun shining straight down, a small box floating over the centre.
   const BASE = '+cam camera pos=0,10,0 target=0 fov=60; +floor plane size=40 color=white rough=1; =scene ambient=.2';
-  const ambient = Math.round(255 * Math.pow(0.2, 1 / 2.2));
+  const ambient = byte(0.2);
   // Floor right of the box: the box covers x -1..1, the frame at the floor spans about -5.8..5.8.
   const floorAt = (s: Scene): number => pixel(renderImage(s.nodes, 21, 21), 13, 10)[0]!;
   const litFloor = (s: Scene): number => pixel(renderImage(s.nodes, 21, 21), 18, 10)[0]!;

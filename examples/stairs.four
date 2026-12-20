@@ -1,0 +1,12 @@
+=scene bg=#151e30 ambient=.54
++base cylinder 2.45 .18 y-.09 #334962
++pole cylinder .16 5.5 y2.75 #f2ad62
++step group
++step/tread box 1.88,.13,.6 x1.1 y.12 #e9d8b7
++step/post cylinder .035 1 x1.94 y.64 #466782
++step/cap sphere .085 x1.94 y1.14 #ffad53
++step/rail box .07,.07,.6974 @1.8815,1.23,-.3318 rx15.178 ry9.6579 #f2ad62
+repeat step 26 0,.18,0 20
+-step_25_rail
++sun light dir=-2,-4,-1 intensity=1.15
++cam camera @8,7,10 target=0,2.7,0 fov=35 minAspect=.95

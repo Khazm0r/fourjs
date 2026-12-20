@@ -35,3 +35,8 @@ export { checkScene, distanceBetween, nearest } from './spatial';
 export type { CheckKind, CheckOptions, Issue, Measurement } from './spatial';
 export { World, Terrain, species, type Plant } from './world';
 export { worldRenderer, chunks } from './render/world';
+export { compileRecipe, presets, worldHelp, type Recipe } from './recipe';
+export { tokenCount, type CompactResult } from './compact';
+export { compactScene } from './scene-compact';
+export { formatMetric } from './metric';
+export { Landscape, type Village, type House, type Lake } from './landscape';

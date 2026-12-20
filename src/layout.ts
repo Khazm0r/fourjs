@@ -9,15 +9,18 @@ export const MAX_PLACEMENTS = 10_000;
 
 export interface Placement {
   pos: Vec3;
+  /** Optional explicit row label, then label_1, label_2, ... */
+  name?: string;
   yaw?: number;
+  height?: number;
   factor?: number;
   color?: string;
 }
 
 const OPTIONS: Record<LayoutName, readonly string[]> = {
-  grid: ['count', 'step'],
-  repeat: ['count', 'step'],
-  circle: ['count', 'radius', 'center', 'start', 'face'],
+  grid: ['count', 'step', 'palette', 'part', 'mask', 'grow', 'rows'],
+  repeat: ['count', 'step', 'turn', 'dh', 'align', 'heights'],
+  circle: ['count', 'radius', 'center', 'start', 'face', 'arc'],
   scatter: ['count', 'area', 'center', 'spacing', 'seed', 'yaw', 'scale', 'palette', 'part'],
   path: ['points', 'count', 'spacing', 'face'],
 };
@@ -80,6 +83,15 @@ export function random(seed: number): () => number {
   };
 }
 
+function palette(props: LayoutOp['props']): string[] {
+  if (props['part'] !== undefined && props['palette'] === undefined) throw new Error('part needs palette');
+  if (props['palette'] === undefined) return [];
+  const colors = parts(props['palette'], 'palette').map(
+    c => coerce({ kind: 'color', def: '#fff', doc: '' }, c, 'palette') as string);
+  if (!colors.length) throw new Error('empty palette');
+  return colors;
+}
+
 function scatter(props: LayoutOp['props'], center: Vec3, n: number, baseYaw: number): Placement[] {
   const [width, depth] = pair(props['area'], 'area');
   if (width <= 0 || depth <= 0) throw new Error('area dimensions must be > 0');
@@ -97,10 +109,7 @@ function scatter(props: LayoutOp['props'], center: Vec3, n: number, baseYaw: num
   if (range.length > 2 || range.includes('')) throw new Error('scale needs min..max');
   const low = positive(range[0], 'scale'), high = positive(range[1] ?? range[0], 'scale');
   if (high < low) throw new Error('scale needs min <= max');
-  if (props['part'] !== undefined && props['palette'] === undefined) throw new Error('part needs palette');
-  const colors = props['palette'] === undefined ? [] : parts(props['palette'], 'palette').map(
-    c => coerce({ kind: 'color', def: '#fff', doc: '' }, c, 'palette') as string);
-  if (!colors.length && props['palette'] !== undefined) throw new Error('empty palette');
+  const colors = palette(props);
   const out: Placement[] = [];
   const cells = new Map<string, Vec3[]>();
   // Cell side = spacing. Only adjacent cells can contain a closer point.
@@ -168,9 +177,64 @@ function path(props: LayoutOp['props'], y: number): Placement[] {
   });
 }
 
+// XYZ volumes are X-fastest, then Y, then Z. The existing two-axis grid
+// keeps its XZ meaning and supports ragged rows.
+function volume(props: LayoutOp['props'], dims: readonly Raw[], [x, y, z]: Vec3): Placement[] {
+  for (const key of ['grow', 'rows', 'mask']) {
+    if (props[key] !== undefined) throw new Error(`${key} needs a 2D grid`);
+  }
+  const nx = count(dims[0], 'columns'), ny = count(dims[1], 'levels'), nz = count(dims[2], 'rows');
+  const n = count(nx * ny * nz);
+  const step = parts(props['step'] ?? 1, 'step');
+  if (step.length !== 1 && step.length !== 3) throw new Error('volume step needs one or three numbers');
+  const dx = number(step[0], 'step'), dy = number(step[1] ?? step[0], 'step'), dz = number(step[2] ?? step[0], 'step');
+  if ((!dx && nx > 1) || (!dy && ny > 1) || (!dz && nz > 1)) throw new Error('grid needs nonzero step on repeated axes');
+  const colors = palette(props);
+  return Array.from({ length: n }, (_, i) => {
+    const a = i % nx, b = Math.floor(i / nx) % ny, c = Math.floor(i / (nx * ny));
+    const p: Placement = { pos: [x + a * dx, y + b * dy, z + c * dz] };
+    if (colors.length) p.color = colors[(a + b + c) % colors.length]!;
+    return p;
+  });
+}
+
+function row(source: SceneNode, props: LayoutOp['props'], n: number): Placement[] {
+  const p = resolve(source);
+  const [x, y, z] = p['pos'] as unknown as Vec3;
+  const [rx, yaw, rz] = p['rot'] as unknown as Vec3;
+  const step = props['step'] ?? 1;
+  const [dx, dy, dz] = parts(step, 'step').length === 1 ? [number(step, 'step'), 0, 0] : point(step, 0, 'step');
+  const turn = number(props['turn'] ?? 0, 'turn');
+  if (!dx && !dy && !dz && !(turn % 360)) throw new Error('repeat needs a nonzero step or turn');
+  const varying = props['heights'] !== undefined || props['dh'] !== undefined;
+  const dh = number(props['dh'] ?? 0, 'dh');
+  const heights = props['heights'] === undefined ? undefined : parts(props['heights'], 'heights');
+  if (heights && props['dh'] !== undefined) throw new Error('use heights or dh');
+  if (heights && heights.length !== n) throw new Error('heights needs one value per copy');
+  if (!varying && props['align'] !== undefined) throw new Error('align needs heights or dh');
+  if (varying && !['box', 'cylinder', 'cone', 'prism', 'wedge'].includes(source.type)) {
+    throw new Error('variable heights need a box, cylinder, cone, prism or wedge');
+  }
+  const align = choice(props['align'], 'align', ['center', 'top', 'base']);
+  if (align !== 'center' && (rx || rz)) throw new Error('top/base alignment needs an upright source');
+  const initial = Number(p['h'] ?? (p['size'] as Vec3 | undefined)?.[1] ?? 0);
+  const scale = Math.abs((p['scale'] as unknown as Vec3)[1]);
+  return Array.from({ length: n }, (_, i) => {
+    const pos: [number, number, number] = [x + dx * i, y + dy * i, z + dz * i];
+    const item: Placement = { pos };
+    if (turn) item.yaw = yaw + turn * i;
+    if (varying) {
+      const h = positive(heights ? heights[i] : initial + i * dh, 'height');
+      item.height = h;
+      if (align !== 'center') pos[1] += (align === 'top' ? -1 : 1) * (h - initial) * scale / 2;
+    }
+    return item;
+  });
+}
+
 /** All returned points are absolute in the chosen parent's coordinate system. */
 export function placements(source: SceneNode, { op, props }: LayoutOp): Placement[] {
-  const keys = [...OPTIONS[op], 'prefix', 'parent'];
+  const keys = [...OPTIONS[op], 'prefix', 'parent', 'ids'];
   for (const key of Object.keys(props)) {
     if (!keys.includes(key)) throw new Error(`unknown ${op} option '${key}'. Use ${keys.join(', ')}`);
   }
@@ -179,27 +243,51 @@ export function placements(source: SceneNode, { op, props }: LayoutOp): Placemen
   if (op === 'path') return path(props, y);
   if (op === 'grid') {
     const dims = parts(props['count'], 'count');
+    if (dims.length === 3) return volume(props, dims, [x, y, z]);
     if (dims.length !== 2) throw new Error('grid needs columns,rows');
     const nx = count(dims[0], 'columns'), nz = count(dims[1], 'rows');
-    const n = count(nx * nz);
+    const grow = number(props['grow'] ?? 0, 'grow');
+    if (!Number.isInteger(grow) || grow !== Number(props['grow'] ?? 0)) throw new Error('grow must be an integer');
+    const last = count(nx + (nz - 1) * grow, 'last row width');
+    count((nx + last) * nz / 2); // limit the full footprint before masking
     const [dx, dz] = pair(props['step'] ?? 1, 'step');
-    if ((!dx && nx > 1) || (!dz && nz > 1)) throw new Error('grid needs nonzero step on repeated axes');
-    return Array.from({ length: n }, (_, i) => ({ pos: [x + i % nx * dx, y, z + Math.floor(i / nx) * dz] }));
+    if ((!dx && Math.max(nx, last) > 1) || (!dz && nz > 1)) throw new Error('grid needs nonzero step on repeated axes');
+    const labels = props['rows'] === undefined ? undefined : String(props['rows']).split(',');
+    if (labels && (labels.length !== nz || new Set(labels).size !== nz || labels.includes(''))) {
+      throw new Error('rows needs one unique id per row');
+    }
+    if (labels && props['prefix'] !== undefined) throw new Error('use rows or prefix, not both');
+    const mask = choice(props['mask'], 'mask', ['all', 'even', 'odd']);
+    const colors = palette(props);
+    const cells: Placement[] = [];
+    for (let row = 0; row < nz; row++) {
+      const start = cells.length;
+      const width = nx + row * grow;
+      for (let col = 0; col < width; col++) {
+        const phase = col + row;
+        if (mask !== 'all' && phase % 2 !== Number(mask === 'odd')) continue;
+        const cell: Placement = { pos: [x + (col - row * grow / 2) * dx, y, z + row * dz] };
+        if (colors.length) cell.color = colors[phase % colors.length]!;
+        if (labels) cell.name = cells.length === start ? labels[row]! : labels[row] + '_' + (cells.length - start);
+        cells.push(cell);
+      }
+      if (labels && cells.length === start) throw new Error('grid mask leaves a named row empty');
+    }
+    if (!cells.length) throw new Error('grid mask selects no cells');
+    return cells;
   }
   const n = count(props['count']);
-  if (op === 'repeat') {
-    const step = props['step'] ?? 1;
-    const [dx, dy, dz] = parts(step, 'step').length === 1 ? [number(step, 'step'), 0, 0] : point(step, 0, 'step');
-    if (!dx && !dy && !dz) throw new Error('repeat needs a nonzero step');
-    return Array.from({ length: n }, (_, i) => ({ pos: [x + dx * i, y + dy * i, z + dz * i] }));
-  }
+  if (op === 'repeat') return row(source, props, n);
   const [cx, cz] = props['center'] === undefined ? [x, z] : pair(props['center'], 'center');
   if (op === 'scatter') return scatter(props, [cx, y, cz], n, (resolved['rot'] as unknown as Vec3)[1]);
   const radius = positive(props['radius'], 'radius');
   const start = number(props['start'] ?? 0, 'start');
+  const arc = number(props['arc'] ?? 360, 'arc');
+  if (!arc || Math.abs(arc) > 360) throw new Error('arc needs a nonzero angle from -360 to 360');
+  const intervals = Math.abs(arc) === 360 ? n : Math.max(1, n - 1);
   const face = choice(props['face'], 'face', ['none', 'out', 'in']);
   return Array.from({ length: n }, (_, i) => {
-    const angle = (start + 360 * i / n) * Math.PI / 180;
+    const angle = (start + arc * i / intervals) * Math.PI / 180;
     const dx = Math.cos(angle) * radius, dz = Math.sin(angle) * radius;
     const pos: Vec3 = [cx + dx, y, cz + dz];
     return face === 'none' ? { pos } : { pos, yaw: face === 'out' ? heading(dx, dz) : heading(-dx, -dz) };

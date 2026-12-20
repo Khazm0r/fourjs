@@ -18,11 +18,21 @@ async function record(scene: Scene) {
     createBindGroupLayout: () => ({}),
     createBindGroup: () => ({}),
     createPipelineLayout: () => ({}),
-    createRenderPipeline: () => ({}),
+    createRenderPipeline: vi.fn((_desc: GPURenderPipelineDescriptor) => ({})),
     createShaderModule: () => ({}),
     createSampler: () => ({}),
+    createRenderBundleEncoder: vi.fn(({ colorFormats }: { colorFormats: string[] }) => {
+      const draws: string[] = [];
+      return {
+        setVertexBuffer: () => {}, setIndexBuffer: () => {}, setPipeline: () => {}, setBindGroup: () => {},
+        drawIndexed: (_indices: number, count: number, _start: number, _base: number, first: number) =>
+          draws.push(`${colorFormats.length ? 'main' : 'shadow'} ${first}+${count}`),
+        finish: () => draws,
+      };
+    }),
     createCommandEncoder: () => ({
       beginRenderPass: ({ colorAttachments }: { colorAttachments: unknown[] }) => ({
+        executeBundles: (bundles: string[][]) => calls.push(...bundles.flat()),
         setVertexBuffer: () => {}, setIndexBuffer: () => {}, setPipeline: () => {}, setBindGroup: () => {},
         drawIndexed: (_indices: number, count: number, _start: number, _base: number, first: number) =>
           calls.push(`${colorAttachments.length ? 'main' : 'shadow'} ${first}+${count}`),
@@ -60,12 +70,61 @@ async function record(scene: Scene) {
     frame(at * 1000);
     return calls.splice(0);
   }
-  return { renderer, canvas, draw, frames };
+  return { renderer, canvas, draw, frames, device };
 }
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe('WebGPU frame reuse', () => {
+  it('replays bundles and only replaces the light program when the light layout changes', async () => {
+    const s = new Scene();
+    expect(exec(s, '+orb sphere; +lamp light; +spin anim orb ry 0 360 2')).toBe('ok r1');
+    const { renderer, draw, device } = await record(s);
+    const pipelines = device.createRenderPipeline;
+    const bundles = device.createRenderBundleEncoder;
+    draw(0);
+    const count = pipelines.mock.calls.length;
+    expect(bundles).not.toHaveBeenCalled();
+    const commands = draw(.1);
+    expect(draw(.2)).toEqual(commands);
+    expect(bundles).toHaveBeenCalledTimes(2);
+    expect(exec(s, '=lamp intensity=.3')).toBe('ok r2');
+    draw(.3);
+    expect(pipelines).toHaveBeenCalledTimes(count);
+    expect(exec(s, '=lamp kind=point')).toBe('ok r3');
+    draw(.4);
+    expect(pipelines).toHaveBeenCalledTimes(count + 2);
+    expect(pipelines.mock.calls.at(-1)![0].fragment?.constants).toEqual({ lightCount: 1, pointMask: 1 });
+    expect(draw(.5)).toEqual(['upload 160', 'main 0+1']);
+    expect(bundles).toHaveBeenCalledTimes(3);
+    renderer.destroy();
+  });
+  it('draws both passes of a moving assembly with a single initial instance upload', async () => {
+    const s = new Scene();
+    expect(exec(s, '+rotor group; +rotor/a box x2 *120; +track anim rotor ry 0 360 4')).toBe('ok r1');
+    const { renderer, draw } = await record(s);
+    expect(draw(0)).toEqual(['upload 19200', 'shadow 0+120', 'main 0+120']);
+    expect(draw(1)).toEqual(['shadow 0+120', 'main 0+120']);
+    exec(s, '=track prop=scale.x from=1 to=1.5');
+    expect(draw(2)).toEqual(['upload 19200', 'shadow 0+120', 'main 0+120']);
+    expect(draw(3)).toEqual(['upload 19200', 'shadow 0+120', 'main 0+120']);
+    renderer.destroy();
+  });
+
+  it('uploads only the moving span, then repacks on changes to the revision', async () => {
+    const s = new Scene();
+    expect(exec(s, '+l box; +rotor group; +rotor/a box x2; +rotor/b box x3; +r box; +track anim rotor ry 0 360 4')).toBe('ok r1');
+    const { renderer, draw } = await record(s);
+    expect(draw(0)).toEqual(['upload 640', 'shadow 0+4', 'main 0+4']);
+    expect(draw(1)).toEqual(['upload 320', 'shadow 0+4', 'main 0+4']);
+    exec(s, '-rotor');
+    expect(draw(2)).toEqual(['upload 320', 'shadow 0+2', 'main 0+2']);
+    exec(s, 'undo');
+    expect(draw(3)).toEqual(['upload 640', 'shadow 0+4', 'main 0+4']);
+    expect(draw(4)).toEqual(['upload 320', 'shadow 0+4', 'main 0+4']);
+    renderer.destroy();
+  });
+
   it('draws 144 boxes in two passes, reuses both resources for camera motion and stops at the last pose', async () => {
     const s = new Scene();
     const boxes = Array.from({ length: 144 }, (_, i) => `+b${i} box pos.x=${i}`);

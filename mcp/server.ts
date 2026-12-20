@@ -24,7 +24,9 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { World } from '../src/world';
 import { Scene } from '../src/scene';
-import { dump, exec, reference } from '../src/lang';
+import { dump, exec } from '../src/lang';
+import { guide } from './guide';
+import { compactScene } from '../src/scene-compact';
 import { version } from '../package.json';
 import { renderPng } from './shot';
 
@@ -103,13 +105,17 @@ scene.onChange(() => {
 /** Runs a batch. `isError` says that it reported a problem and changed nothing. */
 function run(commands: string, frame = aspect): { text: string; isError: boolean } {
   if (/^world\s/.test(commands)) {
-    const source=commands.slice(6).trim();
-    if(source==='reset'){world=new World();return {text:'ok',isError:false};}
-    const text=world.exec(source);
-    return {text,isError:text.startsWith('err')};
+    const source = /^world\s+alpine(?:\s|;|$)/.test(commands) ? commands : commands.slice(6).trim();
+    if (source === 'reset') { world = new World(); return { text: 'ok', isError: false }; }
+    const text = world.exec(source);
+    return { text, isError: text.startsWith('err') };
   }
   const before = scene.rev;
   try {
+    if (commands.trim() === 'pack') {
+      const source = dump(scene.nodes).join('\n');
+      return { text: source ? compactScene(source, { aspect: frame }).source : 'empty', isError: false };
+    }
     const text = exec(scene, commands, { aspect: frame, time: now() });
     return { text, isError: scene.rev === before && ERR_LINE.test(text) };
   } catch (e) {
@@ -270,12 +276,9 @@ const viewerUp = new Promise<boolean>((done) => {
 
 void viewerUp.then((watching) => {
   const description = [
-    'Edit and inspect a live 3D scene with terse text commands. Send several lines in one call; a batch is atomic.',
-    'Y up, metres, degrees. The full reference follows, so there is no need to send `help`.',
+      guide,
     watching ? `A person can watch at http://127.0.0.1:${port}/` : '',
     fileProblem === undefined ? '' : `Changes are NOT saved: ${fileProblem}`,
-    'Separate in-memory Highlands mode: prefix a batch with world and a space. Example: world +land terrain size=2000,2000 height=100; scatter pine count=100000; check world. Use world save for the recipe or world reset to clear. Live scene, shot and disk persistence are separate.',
-    reference(),
   ]
     .filter((s) => s !== '')
     .join('\n');

@@ -1,0 +1,11 @@
+=scene bg=#11182b ambient=.48
+stack | cylinder 5 .32 #152539 | cylinder 4.94 .09 #c68244 | cylinder 4.87 .18 #29415e
+def lantern h c | stack | cylinder .28 .13 #172638 | cylinder .09 $h #b97444 | cylinder .21 .12 #ffbb67 | sphere .29 $c | cone .34 .25 #267984
++rim lantern 1.85 #ffcc80 y.59 arc 13 4.36 start=180
++front lantern .38 #8ceadc y.59 arc 7 4.36 start=15 arc=150
+stack y.59 | cylinder 2.12 .28 #1b2b42 | cylinder 2.03 .1 #eaad64 | cylinder 1.88 .12 #318392
++petal group y1.09 *14 0 25.7143 | box .28 2.4 .32 x1.34 y1.14 rz-18 #42b6b0 | sphere .167 x1.71 y2.28 #ffca80
++gem sphere .85 #fc8 y~2.85:3.64/3
++key light dir=-2,-4,-1 color=#ffdfb4 intensity=1.4
++fill light dir=1,-1,2 color=#b9dfff intensity=.9 shadow=0
++cam camera @2,8,15 target=0,1.8,0 fov=35 minAspect=1.26

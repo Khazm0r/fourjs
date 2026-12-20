@@ -1,10 +1,84 @@
-# four.js 0.2
+# four.js 0.5
 
-Open **Highlands** from the editor or visit `/?world` after `npm run dev`.
-Explore 100,000 trees, 24,500 smaller objects and four square kilometres of
-terrain. See the [world mode guide](docs/highlands.md) and [recipe](examples/highlands.four).
+Open [Aurelia](examples/aurelia.four) at `/?example=aurelia` after `npm run dev`.
+The astronomical clock has 2,159 parts and 12 moving assemblies. Each part
+remains editable. The renderer keeps their geometry resident and uploads
+1,952 bytes of frame and joint data per animation frame on this scene.
 
-![Highlands in the WebGL2 viewer](docs/highlands.png)
+![Aurelia, rendered in four.js with its gears, dial and orrery](docs/aurelia.png)
+
+- [Metric rows, materials and reusable glyphs](docs/metric.md)
+- [Automatic symmetry detection](docs/symmetry.md)
+- [WebGPU motion and buffer updates](docs/render-05.md)
+- [Lighting, shadows and material changes](docs/materials-05.md)
+
+Run `npm run bench:05` to reproduce the [clock comparison](docs/aurelia.md)
+for source tokens, reply and geometry counts. The readable scene and the
+compact scene produce the same ordered nodes. The compact version takes
+2,063 tokens including the reply versus 5,235 for the Three.js r187 source
+with `cl100k_base`. These numbers cover this specific scene with both
+libraries already loaded.
+
+## Parts and layouts
+
+Describe an editable 3D scene in a few lines. Open **Pavilion** at
+`/?example=pavilion` after `npm run dev` to try the
+[parts, layouts and animation syntax](docs/scenes-04.md).
+
+```four
+def lightpost h c | stack | cylinder .09 $h #b97444 | sphere .29 $c
++rim lightpost 1.85 #ffcc80 arc 13 4.36 start=180
++front lightpost .38 #8ceadc arc 7 4.36 start=15 arc=150
+sphere .85 #fc8 y~2.85:3.64/3
+camera 2 8 15 target=0,1.8,0 fov=35
+```
+
+![The full lantern pavilion with two rows of lanterns and a moving sphere](docs/pavilion.png)
+
+The [full pavilion](examples/pavilion.four) also builds a stage, a radial
+pattern of petals and two lights. Every part can be edited and saved.
+**Compact** finds repeated shapes in expanded commands and checks the result
+by replaying it. Use `pack` in the MCP `four` tool for a short scene snapshot.
+
+On [eight new scene tasks](docs/v04-tokens.md), code plus text replies cost
+**267 tokens for four.js and 901 for Three.js** with `cl100k_base`.
+Savings range from 57.0% to 78.2%, with 70.4% across the suite. Both engines
+start loaded. The comparison excludes documentation, installation and the viewer.
+
+## World mode
+
+Open **World editor** or visit `/?world=alpine` after `npm run dev`.
+This [28-token world](examples/alpine.four) places 100,000 trees, two river
+paths, a lake and 40 houses on four square kilometres of mountain terrain.
+
+```four
+world alpine 4km2 seed=42
+forest mixed 100k
+lake medium
+river 2
+village medieval 40
+```
+
+![The Alpine recipe in the four.js world editor](docs/alpine.png)
+
+The [compact syntax guide](docs/compact.md) covers presets, macros, edits and
+equivalence checks. Try **Compact** on [Highlands](examples/highlands.four)
+to turn 171 input tokens into `use highlands` (3 tokens). **No presets**
+describes the same world in 98 tokens. The short reference depends on the
+built-in version 1 template. Counts use o200k_base for the recipe alone.
+
+## Scene mode
+
+Try **Spiral** or `/?example=stairs` for a [26-step staircase](examples/stairs.four).
+Each step is editable. The [short scene syntax](docs/scene-short.md) supports
+positional dimensions, transforms, animations, patterned grids and turns.
+**Compact** in the local console previews shorter input and checks the result
+against the current scene. **Restore** brings the original input back.
+
+The [earlier six-scene comparison](docs/scene-tokens.md) measures 992 tokens for
+Three.js, 757 for the original four.js inputs, 671 after automatic compaction
+and 460 with hand-written short commands and layouts. These totals use
+`cl100k_base` for code and text replies, excluding setup and documentation.
 
 four.js is a WebGPU 3D engine written in TypeScript and built to be driven by AI
 agents with few tokens. An agent edits and inspects the scene with short text
@@ -27,6 +101,11 @@ npm run dev
 npm run build
 npm test
 npm run shot -- examples/beacon-bay.four bay.png 768 0
+npm run bench:compact  # verify world recipes and compare their input tokens
+npm run --silent compact -- examples/highlands.four portable
+npm run --silent compact -- examples/starter.four scene
+npm run bench:04       # eight new scenes, two tokenizers and automatic replay checks
+npm run bench:scenes   # earlier six-scene workload
 npm run bench:worlds   # input tokens for manual copies and generated layouts
 npm run bench:runtime  # CPU rendering, view and command timings
 ```
@@ -34,7 +113,8 @@ npm run bench:runtime  # CPU rendering, view and command timings
 Open the address printed by Vite. Choose **Beacon Bay**, **Forest** or **Checks**.
 You can append `?example=bay`, `?example=forest` or `?example=checks` to the
 address. In **Checks**, click **Run checks**, **Repair and check**, then **Undo**.
-The [source scenes](examples) work in the console, the CPU snapshot tool and MCP.
+The Scene examples work in the console, the CPU snapshot tool and MCP.
+Use the WebGL2 world editor for Alpine, Highlands and other world recipes.
 WebGPU is needed for the live picture. The console and CPU rendering also work without it.
 
 ## A first layout
@@ -209,8 +289,8 @@ describes the command path, rendering optimizations and benchmark results.
 ## MCP server
 
 An agent can drive a scene through the Model Context Protocol. The server offers
-two tools, and the description of `four` holds the whole language reference, so an
-agent can start without a `help` call:
+two tools. The description of `four` contains a short guide. Ask for
+`help short`, `help grid` or `help all` when more detail is needed.
 
 - `four` takes a batch of commands and returns the reply
 - `shot` returns a PNG of the scene for the cases where text is not enough
@@ -255,6 +335,8 @@ Register it with an MCP client, for example:
 
 Implemented:
 
+- [compact worlds](docs/compact.md) with seeded landscapes, an interactive editor, versioned templates and verified token optimization
+
 - scene model (flat node map, only non-default props stored)
 - command language with atomic batches and collected errors
 - prefabs, repeatable layouts and deterministic scatter
@@ -271,5 +353,4 @@ Implemented:
 Not yet:
 
 - textures, imported models and a full physics simulation
-- a token comparison on a larger task set and with other tokenizers; the current
-  one covers seven small jobs
+- coverage of full production workloads beyond the small benchmark scenes

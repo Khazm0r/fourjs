@@ -1,0 +1,12 @@
+terrain 2000 115 256
+sky clouds=.55
+sun 1.2
+water 19 .25
+fog .0035 #cee0dc
+wind .65 40
+biome forest 20..90 32 .8 42
+pine 75k forest 2
+oak 25k forest 2 81
+rock 3500 1.6
+bush 9k forest 1.4
+flower 12k forest

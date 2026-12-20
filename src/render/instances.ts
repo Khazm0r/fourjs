@@ -1,5 +1,5 @@
 import type { Bounds, MeshType, Nodes, SceneNode } from '../types';
-import { isMirrored, multiply, normalMatrix } from '../math';
+import { isMirrored, multiply, normalMatrix, type Mat4 } from '../math';
 import { colorToLinear, MESH_TYPES, resolve } from '../schema';
 import { isVisible, meshBounds, shapeMatrix, worldMatrix } from '../query';
 
@@ -41,7 +41,8 @@ function union(a: Bounds | null, b: Bounds): Bounds {
 
 /** Keep the renderer's mesh order and the insertion order within each type.
  * A change in winding starts a new batch, preserving equal-depth draw order. */
-export function packInstances(nodes: Nodes, shadows: boolean, buffer: Float32Array<ArrayBuffer>): Instances {
+export function packInstances(nodes: Nodes, shadows: boolean, buffer: Float32Array<ArrayBuffer>,
+  record?: (node: SceneNode, slot: number, model: Mat4, data: Float32Array<ArrayBuffer>) => void): Instances {
   const groups = new Map<string, SceneNode[]>();
   for (const type of MESH_TYPES) groups.set(type, []);
   let count = 0;
@@ -77,6 +78,7 @@ export function packInstances(nodes: Nodes, shadows: boolean, buffer: Float32Arr
       data[offset + 35] = 1;
       data[offset + 36] = props['metal'] as number;
       data[offset + 37] = props['rough'] as number;
+      record?.(node, index - 1, model, data);
 
       // Shadow fit and depth use exactly the same transforms as the draw.
       if (shadows) {

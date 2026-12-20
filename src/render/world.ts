@@ -1,3 +1,4 @@
+import { buildings, waterways } from './landmarks';
 import { lookAt, multiply, perspective, type Vec3 } from '../math';
 import { species, type World, type Plant } from '../world';
 
@@ -55,7 +56,11 @@ void main(){
   if(dot(n,ray)>0.) n=-n;
   vec3 col=albedo*(.23+.32*day+.62*light*power*day*max(0.,dot(n,sun)));
   if(mode==0) col*=1.-day*.42*texture(shadeMap,pos.xz/terrainSize+.5).r;
-  if(mode==2) col=mix(col,sky,.45*pow(1.-abs(dot(n,ray)),2.));
+  if(mode==2 || mode==4) {
+    float wave=sin(pos.x*.81+pos.z*.24+clockTime+sin(pos.z*.33))*sin(pos.z*.71+clockTime*.8+sin(pos.x*.35));
+    float shimmer=pow(max(0.,wave),6.)*.18;
+    col=mix(col,sky,.45*pow(1.-abs(dot(n,ray)),2.))+day*(shimmer+.025*wave);
+  }
   result=vec4(mix(sky,col,exp(-fog*distance(pos,eye))),1.);
 }`;
 
@@ -154,15 +159,26 @@ export function worldRenderer(canvas: HTMLCanvasElement, world: World) {
         data[at++] = (u / n - .5) * land.width;
         data[at++] = water ? world.water : y;
         data[at++] = (v / n - .5) * land.depth;
-        data[at++] = water ? .13 : .32 + h * .31;
-        data[at++] = water ? .55 : .59 + h * .08;
-        data[at++] = water ? .65 : .24 + h * .34;
+        if (land.alpine && !water) {
+          const rock = Math.min(1, Math.max(0, (y - 85) / 40));
+          const snow = Math.min(1, Math.max(0, (y - 166) / 40));
+          data[at++] = .34 + .14 * h + .03 * rock + .46 * snow;
+          data[at++] = .60 + .08 * h - .18 * rock + .49 * snow;
+          data[at++] = .25 + .08 * h + .21 * rock + .46 * snow;
+        } else {
+          data[at++] = water ? .13 : .32 + h * .31;
+          data[at++] = water ? .55 : .59 + h * .08;
+          data[at++] = water ? .65 : .24 + h * .34;
+        }
       }
     }
     return buffer(data);
   }
   const maxHeight = land.heights.reduce((a, b) => Math.max(a, b), 0) + 10;
   const ground = surface(false), sea = world.water > -1e6 ? surface(true) : null;
+  const plan = world.landscape;
+  const channels = plan && (plan.lake || plan.rivers.length) ? buffer(waterways(plan)) : null;
+  const town = plan?.village ? buffer(buildings(plan.village)) : null;
   const meshes = new Map<string, ReturnType<typeof buffer>>();
   for (const kind of species) for (const far of [true, false]) meshes.set(kind + far, buffer(model(kind, far)));
   const cells = chunks(world), gpu = new Map<Float32Array, WebGLBuffer>();
@@ -185,6 +201,9 @@ export function worldRenderer(canvas: HTMLCanvasElement, world: World) {
     ctx.ellipse(t.x - reach * r * .4, t.z - reach * r * .3, r * (1 + Math.abs(reach) * .65), r, .644, 0, Math.PI * 2);
   }
   ctx.fill();
+  for (const h of plan?.village?.houses ?? []) {
+    ctx.fillRect(h.x - h.width / 2 - reach, h.z - h.depth / 2 - reach * .75, h.width + 1, h.depth + 1);
+  }
   const texture = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, texture);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, mask);
@@ -244,7 +263,10 @@ export function worldRenderer(canvas: HTMLCanvasElement, world: World) {
       gl.enable(gl.DEPTH_TEST);
       gl.uniform3fv(loc('eye'), eye);
       gl.uniformMatrix4fv(loc('vp'), false, multiply(projection, view));
-      draw(ground, 0); if (sea) draw(sea, 2);
+      draw(ground, 0);
+      if (sea) draw(sea, 2);
+      if (channels) draw(channels, 4);
+      if (town) draw(town, 5);
       let visible = 0;
       for (const cell of cells) {
         const x = cell.x - eye[0], z = cell.z - eye[2], dist = Math.hypot(x, z);

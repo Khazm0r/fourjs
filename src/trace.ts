@@ -21,10 +21,9 @@ export interface Image {
 interface Surface {
   type: MeshType;
   inverse: Mat4;
-  base: Vec3;
   diffuse: Vec3;
-  spec: Vec3;
-  shininess: number;
+  f0: Vec3;
+  alpha2: number;
   /** Distance of the mesh's own origin from the world origin. */
   reach: number;
 }
@@ -128,16 +127,14 @@ export function renderImage(nodes: Nodes, width: number, height: number, samples
     const p = resolve(nodes.get(t.id) as SceneNode);
     const base = colorToLinear(p['color'] as string);
     const metal = Math.min(1, Math.max(0, p['metal'] as number));
-    const rough = Math.min(1, Math.max(0, p['rough'] as number));
-    const a = Math.max(rough * rough, 0.001);
+    const rough = Math.min(1, Math.max(0.045, p['rough'] as number));
     const mix = (c: number): number => 0.04 + (c - 0.04) * metal;
     return {
       type: t.type,
       inverse: t.inverse,
-      base,
       diffuse: [base[0] * (1 - metal), base[1] * (1 - metal), base[2] * (1 - metal)],
-      spec: [mix(base[0]), mix(base[1]), mix(base[2])],
-      shininess: Math.min(2048, Math.max(1, 2 / (a * a) - 2)),
+      f0: [mix(base[0]), mix(base[1]), mix(base[2])],
+      alpha2: rough ** 4,
       reach: Math.hypot(t.model[12]!, t.model[13]!, t.model[14]!),
     };
   });
@@ -146,7 +143,8 @@ export function renderImage(nodes: Nodes, width: number, height: number, samples
 
   const data = new Uint8Array(width * height * 3);
   const n = Math.max(1, Math.floor(samples));
-  const encode = (c: number): number => Math.pow(Math.min(1, Math.max(0, c)), 1 / 2.2);
+  const encode = (c: number): number =>
+    c <= 0.0031308 ? 12.92 * Math.max(c, 0) : 1.055 * Math.min(1, c) ** (1 / 2.4) - 0.055;
 
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
@@ -188,33 +186,43 @@ export function renderImage(nodes: Nodes, width: number, height: number, samples
           ]);
           const pos: Vec3 = [cam.eye[0] + dir[0] * best, cam.eye[1] + dir[1] * best, cam.eye[2] + dir[2] * best];
           const view = normalize([-dir[0], -dir[1], -dir[2]]);
-          let cr = ambient * s.base[0];
-          let cg = ambient * s.base[1];
-          let cb = ambient * s.base[2];
+          const nv = Math.min(1, Math.max(0, normal[0] * view[0] + normal[1] * view[1] + normal[2] * view[2]));
+          const a2 = s.alpha2;
+          const viewTerm = Math.sqrt(a2 + (1 - a2) * nv * nv);
+          const compensation = 2.259 * a2 * nv; // Rough GGX limit, see render/shader.ts
+          let cr = ambient * s.diffuse[0];
+          let cg = ambient * s.diffuse[1];
+          let cb = ambient * s.diffuse[2];
           for (const lamp of lamps) {
             let l = lamp.v;
             let atten = 1;
             if (lamp.point) {
               const d: Vec3 = [lamp.v[0] - pos[0], lamp.v[1] - pos[1], lamp.v[2] - pos[2]];
-              const dist2 = Math.max(d[0] * d[0] + d[1] * d[1] + d[2] * d[2], 0.0001);
-              const inv = 1 / Math.sqrt(dist2);
+              const dist2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+              const inv = 1 / Math.sqrt(Math.max(dist2, 1e-12));
               l = [d[0] * inv, d[1] * inv, d[2] * inv];
-              atten = 1 / dist2;
+              atten = 1 / Math.max(dist2, 0.01);
             }
-            const nDotL = Math.max(normal[0] * l[0] + normal[1] * l[1] + normal[2] * l[2], 0);
-            if (nDotL === 0) continue;
+            const nl = Math.min(1, normal[0] * l[0] + normal[1] * l[1] + normal[2] * l[2]);
+            if (nl <= 0) continue;
             if (lamp.shadow) {
               const lift = SHADOW_OFFSET * Math.max(eyeReach, s.reach, Math.hypot(pos[0], pos[1], pos[2]));
               const from: Vec3 = [pos[0] + normal[0] * lift, pos[1] + normal[1] * lift, pos[2] + normal[2] * lift];
               if (blocked(surfaces, tree.candidates(from, l, 0, Infinity, scratch), from, l)) continue;
             }
             const h = normalize([l[0] + view[0], l[1] + view[1], l[2] + view[2]]);
-            const nDotH = Math.max(normal[0] * h[0] + normal[1] * h[1] + normal[2] * h[2], 0);
-            const spec = ((s.shininess + 8) / 8) * Math.pow(nDotH, s.shininess);
-            const k = nDotL * atten;
-            cr += (s.diffuse[0] + s.spec[0] * spec) * lamp.color[0] * k;
-            cg += (s.diffuse[1] + s.spec[1] * spec) * lamp.color[1] * k;
-            cb += (s.diffuse[2] + s.spec[2] * spec) * lamp.color[2] * k;
+            const nh = Math.min(1, Math.max(0, normal[0] * h[0] + normal[1] * h[1] + normal[2] * h[2]));
+            const vh = Math.min(1, Math.max(0, view[0] * h[0] + view[1] * h[1] + view[2] * h[2]));
+            const fresnel = (1 - vh) ** 5;
+            const d = 1 - (1 - a2) * nh * nh;
+            const visibility = nl * viewTerm + nv * Math.sqrt(a2 + (1 - a2) * nl * nl);
+            const spec = (0.5 * a2) / (d * d * Math.max(visibility, 1e-6));
+            const k = nl * atten;
+            const diffuse = 0.96 * (1 - fresnel);
+            const [r0, g0, b0] = s.f0;
+            cr += (s.diffuse[0] * diffuse + (r0 + (1 - r0) * fresnel) * (1 + r0 * compensation) * spec) * lamp.color[0] * k;
+            cg += (s.diffuse[1] * diffuse + (g0 + (1 - g0) * fresnel) * (1 + g0 * compensation) * spec) * lamp.color[1] * k;
+            cb += (s.diffuse[2] * diffuse + (b0 + (1 - b0) * fresnel) * (1 + b0 * compensation) * spec) * lamp.color[2] * k;
           }
           r += encode(cr);
           g += encode(cg);

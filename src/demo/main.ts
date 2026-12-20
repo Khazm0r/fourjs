@@ -1,4 +1,8 @@
-import { Scene, exec, diffNodes, Renderer, VERSION, type Nodes } from '../index';
+import { Scene } from '../scene';
+import { exec, diffNodes } from '../lang';
+import { Renderer } from '../render/renderer';
+import { version as VERSION } from '../../package.json';
+import type { Nodes } from '../types';
 import { recipes } from './examples';
 
 declare global {
@@ -34,6 +38,8 @@ const statusLine = el<HTMLDivElement>('status');
 const log = el<HTMLDivElement>('log');
 const form = el<HTMLFormElement>('entry');
 const input = el<HTMLTextAreaElement>('input');
+const compact = el<HTMLButtonElement>('compact');
+const entryHint = el<HTMLSpanElement>('entry-hint');
 
 const scene = new Scene();
 el('version').textContent = VERSION;
@@ -138,6 +144,30 @@ function loadExample(id: string): void {
   appendLines(detail, example.source.trim(), 'in');
   const actions = document.createElement('div');
   actions.className = 'actions';
+  if (example.source.startsWith('metric')) {
+    const toggle = document.createElement('button');
+    toggle.textContent = 'Show compact source';
+    const packed = document.createElement('details');
+    const caption = document.createElement('summary');
+    packed.append(caption);
+    toggle.addEventListener('click', async () => {
+      toggle.disabled = true;
+      try {
+        const { compactScene } = await import('../scene-compact');
+        const result = compactScene(example.source);
+        caption.textContent = `Verified source · ${result.before} → ${result.after} tokens (o200k_base)`;
+        appendLines(packed, result.source, 'in');
+        toggle.remove();
+        detail.after(packed);
+        packed.open = true;
+        caption.scrollIntoView({ block: 'nearest' });
+      } catch (e) {
+        show('Compact', e instanceof Error ? e.message : String(e));
+        toggle.disabled = false;
+      }
+    });
+    actions.append(toggle);
+  }
   for (const { label, command, edit } of example.actions) {
     const button = document.createElement('button');
     button.textContent = label;
@@ -150,7 +180,8 @@ function loadExample(id: string): void {
   appendLines(card, reply, 'out');
   log.append(card);
   updateStatus();
-  log.scrollTop = log.scrollHeight;
+  // On small screens keep the example title and instructions in view.
+  log.scrollTop = Math.min(log.scrollHeight - log.clientHeight, card.offsetTop - log.offsetTop);
 }
 
 /** The server's revision in live mode, once it has sent one. */
@@ -175,11 +206,47 @@ function updateStatus(): void {
   for (const button of buttons) button.setAttribute('aria-pressed', String(example?.id === button.dataset['example']));
 }
 
+let originalInput: string | undefined;
+function resetCompact(): void {
+  originalInput = undefined;
+  compact.textContent = 'Compact';
+  compact.disabled = !input.value.trim();
+  entryHint.textContent = 'Ctrl+Enter to run';
+}
+
+async function shortenInput(): Promise<void> {
+  if (originalInput !== undefined) {
+    input.value = originalInput;
+    resetCompact();
+    input.focus();
+    return;
+  }
+  const text = input.value;
+  compact.disabled = true;
+  try {
+    const { compactScene } = await import('../scene-compact');
+    if (text !== input.value) return;
+    const result = compactScene(text, { scene, ...frame() });
+    if (result.after < result.before) {
+      originalInput = text;
+      input.value = result.source;
+      compact.textContent = 'Restore';
+    }
+    entryHint.textContent = `${result.before} → ${result.after} tokens`;
+    input.focus();
+  } catch (e) {
+    show(text, e instanceof Error ? e.message : String(e));
+  } finally {
+    compact.disabled = !input.value.trim();
+  }
+}
+
 function submit(): void {
   const source = input.value.trim();
   if (source === '') return;
   run(source);
   input.value = '';
+  resetCompact();
   input.focus();
 }
 
@@ -209,6 +276,10 @@ window.four = {
 if (live === undefined) {
   buttons.push(...examples.querySelectorAll<HTMLButtonElement>('button[data-example]'));
   examples.hidden = false;
+  compact.hidden = false;
+  resetCompact();
+  input.addEventListener('input', resetCompact);
+  compact.addEventListener('click', shortenInput);
   undo.hidden = false;
   undo.addEventListener('click', () => run('undo'));
   for (const button of buttons) button.addEventListener('click', () => loadExample(button.dataset['example']!));

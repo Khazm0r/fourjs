@@ -1,11 +1,11 @@
-# Highlands · World mode in 0.2
+# Highlands · Long-form world recipes
 
 Start the demo with `npm run dev` and open `/?world`. Drag to look, move with
 WASD, hold Shift to sprint, and use Q/E to change height. The camera follows
 terrain or water and stays within the map. Trees do not block the camera.
-Expand **World commands** to edit the entire recipe. **Build world** replaces
-the preview only on success. **Save .four** exports the last built recipe.
-**Open .four** accepts a world recipe. Use the original editor for scene files.
+Edit **World commands** and select **Build** to replace the preview on success.
+**Save .four** exports the editor text. **Open** accepts a world recipe.
+See [compact syntax](compact.md) for the equivalent 0.3 commands. Use the original editor for scene files.
 
 ## API
 
@@ -87,5 +87,4 @@ visited chunks until dispose. Distant trees switch to simpler meshes at 150 m.
 Small plants disappear at a 230 m chunk cutoff. All plant
 chunks beyond 850 m are culled. Shadows are baked canopy projections for the
 chosen sun direction. The sky, wind and water animate in the shader. Rebuild
-the renderer after editing the world. The FPS display measures animation
-callbacks and depends on the browser, viewport and hardware.
+the renderer after editing the world.

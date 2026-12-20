@@ -571,8 +571,21 @@ function layout(batch: Batch, op: LayoutOp, aspect: number): string | undefined 
   } catch (e) {
     return e instanceof Error ? e.message : String(e);
   }
+  // Explicit names let the scene compactor preserve ids used by later edits.
+  if (props['ids'] !== undefined) {
+    if (props['rows'] !== undefined || props['prefix'] !== undefined) return 'ids conflicts with rows or prefix';
+    const ids = String(props['ids']).split(',');
+    if (ids.length !== plan.length || new Set(ids).size !== ids.length || ids.some(n => !ID_RE.test(n))) {
+      return 'ids needs one unique id per placement';
+    }
+    if (reuse && ids[0] !== id) return `ids must start with source '${id}'`;
+    for (const [i, p] of plan.entries()) p.name = ids[i]!;
+  }
   const { index } = batch;
   const tree = descendants(index.children, [id]);
+  if (reuse && plan[0]?.name !== undefined && plan[0].name !== id) {
+    return `first row must start with source '${id}'`;
+  }
   if (parent !== undefined && tree.has(parent)) return `cannot place copies inside their source '${id}'`;
   let perCopy = tree.size;
   for (const key of tree) perCopy += index.tracks.get(key)?.length ?? 0;
@@ -590,12 +603,14 @@ function layout(batch: Batch, op: LayoutOp, aspect: number): string | undefined 
 
   // Copies retain animation tracks. Refuse a layout a track would immediately undo.
   const pos = resolve(source)['pos'] as unknown as Vec3;
+  const heightKey = source.type === 'cylinder' || source.type === 'cone' ? 'h' : 'size.y';
   for (const a of index.tracks.get(id) ?? []) {
     const path = a.props['prop'];
     const axis = ['pos.x', 'pos.y', 'pos.z'].indexOf(String(path));
     if ((axis >= 0 && plan.some((p) => Math.abs(p.pos[axis]! - pos[axis]!) >= .00005)) ||
         (String(path).startsWith('scale.') && plan[0]?.factor !== undefined) ||
-        (path === 'rot.y' && plan.some((p) => p.yaw !== undefined))) {
+        (path === 'rot.y' && plan.some((p) => p.yaw !== undefined)) ||
+        (path === heightKey && plan[0]?.height !== undefined)) {
       return `${path} of '${id}' is driven by anim '${a.id}'. Place a parent group instead`;
     }
   }
@@ -605,10 +620,11 @@ function layout(batch: Batch, op: LayoutOp, aspect: number): string | undefined 
     const p = plan[i]!;
     const values: Record<string, Raw> = { pos: p.pos };
     if (p.yaw !== undefined) values['rot.y'] = p.yaw;
+    if (p.height !== undefined) values[heightKey] = p.height;
     if (parent !== undefined) values['parent'] = parent;
     if (p.factor !== undefined) values['scale'] = baseScale.map(v => v * p.factor!);
     if (p.color !== undefined && part === undefined) values['color'] = p.color;
-    const name = original ? id : `${prefix}_${reuse ? i : i + 1}`;
+    const name = original ? id : p.name ?? `${prefix}_${reuse ? i : i + 1}`;
     const problem = original
       ? applyOp(batch, { op: 'set', id, props: values }, aspect)
       : applyOp(batch, { op: 'add', id: name, like: id, props: values }, aspect);
@@ -763,6 +779,16 @@ export class Scene {
 
   get canUndo(): boolean {
     return this.cursor > 0;
+  }
+
+  /** Try edits without notifying listeners or altering this scene's undo path.
+   * Revisions are immutable. Only the history array and cursor need copying. */
+  fork(): Scene {
+    const copy = new Scene();
+    copy.history = this.history.slice();
+    copy.cursor = this.cursor;
+    copy.counter = this.counter;
+    return copy;
   }
 
   /** `aspect` is the width / height of the frame a camera `fit` should fill. Default 16:9. */

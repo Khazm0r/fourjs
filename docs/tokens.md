@@ -30,8 +30,11 @@ The output columns count the reply it reads.
 ## Reference cost
 
 The seven jobs use 586 tokens with four.js and 1694 with three.js.
-Reading the full four.js reference (`help all`) once adds **982 tokens**.
-That brings the total to 1568 tokens, 126 fewer than three.js.
+The default four tool guide without viewer or file warnings adds 262 tokens if shown once, for 848 in total.
+
+For comparison, the following scenario starts with the complete reference instead of the short guide.
+Reading the full four.js reference (`help all`) once adds **1429 tokens**.
+That brings the total to 2015 tokens, 321 more than three.js.
 This calculation assumes the agent already knows three.js and receives the four.js reference once.
 Tool wrappers and repeated transmission of schemas depend on the host.
 
@@ -42,3 +45,4 @@ Tool wrappers and repeated transmission of schemas depend on the host.
 - Only the animation task includes a render loop. The three.js code uses shared materials and loops.
 - Bounds catch placement errors. They cannot establish pixel equivalence.
 - For larger layouts, see [manual copies and generated trees](layout-tokens.md).
+- For six independent scenes, two tokenizers and full object checks, see [scene measurements](scene-tokens.md).

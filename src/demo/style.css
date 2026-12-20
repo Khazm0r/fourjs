@@ -117,7 +117,8 @@ body {
 }
 
 .examples:not([hidden]) {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 5px;
   padding: 10px 12px;
   border-bottom: 1px solid var(--line);
@@ -133,8 +134,8 @@ body {
   cursor: pointer;
 }
 
+.examples button[data-example="aurelia"] { grid-column: 1 / -1; }
 .examples button {
-  flex: auto;
   white-space: nowrap;
 }
 
@@ -261,13 +262,15 @@ code {
 
 .entry-row {
   display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
   align-items: center;
   justify-content: space-between;
   margin-top: 8px;
 }
 
 .entry button {
-  padding: 5px 16px;
+  padding: 5px 10px;
   border: 1px solid #343a44;
   border-radius: 4px;
   background: #232830;
@@ -287,7 +290,7 @@ code {
 @media (max-width: 760px) {
   .app {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: min(50vh, calc(80vw + 29px)) minmax(0, 1fr);
   }
 
   .console {

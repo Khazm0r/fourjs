@@ -1,4 +1,4 @@
-# four.js 0.1 specification
+# four.js 0.5 scene specification
 
 four.js is a WebGPU 3D engine driven by AI agents. The main design goal is that an
 agent spends as few tokens as possible: short text commands instead of JSON or
@@ -154,19 +154,34 @@ Edits:
 
 ### Templates and layouts
 
+The [short scene grammar](scene-short.md) specifies positional dimensions,
+transforms, animations, layout arguments and grid naming. These forms lower
+to the same scene operations. Dumps continue to use full property names.
+The [0.4 scene guide](scenes-04.md) covers generated names, inline motion,
+group and stack children, parametric parts, layout suffixes and limits.
+`exec(scene, input, { aspect, time, library })` accepts an optional string
+`library` containing `def` and `mat` statements, scoped to this call.
+The [0.5 metric guide](metric.md) describes the optional `metric` block,
+material references, symbols, placement and motion suffixes. The block
+lowers to existing scene commands. Its implicit group context applies
+only to metric rows. Regular commands keep their normal units and paths.
+
 `prefab id` sets `prefab=1` on a mesh or group. `prefab name source` snapshots
 a detached subtree with that flag. `+id ^name` copies the subtree and removes
 the new root's template flag before overrides. Existing copies stay independent.
 
 ```text
-grid id columns,rows [step=dx,dz]
-repeat id count=n [step=x,y,z]
-circle id count=n radius=r [center=x,z] [start=degrees] [face=none|in|out]
+grid id columns,rows [step=dx,dz] [mask=all|odd|even] [palette=colors] [part=child] [grow=integer] [rows=ids]
+grid id X,Y,Z [step=dx,dy,dz] [palette=colors] [part=child]
+repeat id count=n [step=x,y,z] [turn=degrees] [dh=delta|heights=values] [align=center|base|top]
+circle id count=n radius=r [center=x,z] [start=degrees] [face=none|in|out] [arc=degrees]
 path id points=x,z|x,z|... [count=n | spacing=d] [face=none|forward]
 scatter id count=n area=w,d [center=x,z] [seed=1] [spacing=0] [yaw=0] [scale=min..max] [palette=red,green] [part=child]
 ```
 
-All five accept `prefix=id` and `parent=id|none`. They place an existing mesh
+All five accept `prefix=id` and `parent=id|none`. Use `ids=a,b,...` for explicit
+unique names in placement order. It conflicts with `prefix` and `rows`. The first
+name must match the source id if the source is reused. Layouts place an existing mesh
 or group in local coordinates. The first placement reuses a regular source,
 then `id_1`, `id_2` and so on are new subtrees. For a template or an explicit
 prefix or parent, every placement is new, starting at suffix `_1`. The scene
@@ -410,6 +425,7 @@ export class Scene {
   readonly nodes: Nodes;                       // current state (getter)
   readonly rev: number;                        // getter, starts at 0
   readonly canUndo: boolean;
+  fork(): Scene;                               // independent history cursor and listeners
   apply(ops: readonly Op[], aspect?: number): ApplyResult;  // an empty batch leaves the revision unchanged
   undo(n?: number): ApplyResult;               // errors use index 0; n beyond the history moves as far as possible
   redo(n?: number): ApplyResult;
@@ -427,7 +443,7 @@ collects one `OpError` per failing op (later ops are still checked against the d
 export function exec(scene: Scene, input: string, options?: { aspect?: number; time?: number }): string;   // implements section 2 exactly
 export function diffNodes(from: Nodes, to: Nodes): string[]; // lines for `diff`
 export function dump(nodes: Nodes, ids?: readonly string[]): string[]; // lines for `get`
-export function reference(): string;  // help all, also included in the MCP tool description
+export function reference(): string;  // help all, available on demand
 ```
 
 ### `src/frame.ts`, `src/bounds-index.ts` and `src/ray-index.ts`

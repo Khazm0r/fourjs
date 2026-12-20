@@ -98,10 +98,10 @@ function transforms<T extends Matrix>(ArrayType: new (length: number) => T) {
     return multiply(worldMatrix(nodes, node.id), shapeMatrix(node));
   }
 
-  return { worldMatrix, shapeMatrix, modelMatrix };
+  return { localMatrix, worldMatrix, shapeMatrix, modelMatrix };
 }
 
-export const { worldMatrix, shapeMatrix } = transforms(Float32Array);
+export const { localMatrix, worldMatrix, shapeMatrix } = transforms(Float32Array);
 export const precise = transforms(Float64Array);
 
 /** Templates can be edited, copied and explicitly measured without entering the world. */
@@ -201,7 +201,18 @@ export const CORNERS: Partial<Record<string, readonly number[]>> = {
 };
 
 /** Grows min and max by the exact extent of a unit shape under the matrix m. */
-function extend(type: string, m: Matrix, min: number[], max: number[]): void {
+export function extendMeshBounds(type: string, m: Matrix, min: number[], max: number[]): void {
+  // The support of an affine box along each world axis is the sum of
+  // the absolute projected half-edges. No corner allocations per frame.
+  if (type === 'box' || type === 'plane') {
+    for (let k = 0; k < 3; k++) {
+      const e = (Math.abs(m[k]!) + (type === 'box' ? Math.abs(m[k + 4]!) : 0) + Math.abs(m[k + 8]!)) / 2;
+      const c = m[k + 12]!;
+      if (c - e < min[k]!) min[k] = c - e;
+      if (c + e > max[k]!) max[k] = c + e;
+    }
+    return;
+  }
   const grow = (k: number, lo: number, hi: number): void => {
     if (lo < min[k]!) min[k] = lo;
     if (hi > max[k]!) max[k] = hi;
@@ -236,7 +247,7 @@ function extend(type: string, m: Matrix, min: number[], max: number[]): void {
 export function meshBounds(type: string, model: Matrix): Bounds {
   const min: [number, number, number] = [Infinity, Infinity, Infinity];
   const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
-  extend(type, model, min, max);
+  extendMeshBounds(type, model, min, max);
   return { min, max };
 }
 
@@ -256,7 +267,7 @@ export function bounds(nodes: Nodes, ids: readonly string[], withDescendants = t
     const node = nodes.get(id);
     if (!node || !isMesh(node) || (ids.length === 0 && isPrefab(nodes, id))) continue;
     found = true;
-    extend(node.type, precise.modelMatrix(nodes, node), min, max);
+    extendMeshBounds(node.type, precise.modelMatrix(nodes, node), min, max);
   }
   return found ? { min, max } : null;
 }

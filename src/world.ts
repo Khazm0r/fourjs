@@ -1,4 +1,8 @@
 import { random } from './layout';
+import { Landscape } from './landscape';
+import { expandedRecipe, optimizeRecipe, type CompactResult } from './compact';
+import { compileRecipe, species, statements, worldHelp } from './recipe';
+export { species } from './recipe';
 
 type Options = Record<string, string>;
 function requireValue(ok: unknown, message: string): asserts ok {
@@ -55,10 +59,13 @@ export class Terrain {
   readonly heights: Float32Array;
   readonly steps: number;
   readonly seed: number;
+  readonly alpine: boolean;
   constructor(readonly id: string, p: Options) {
     [this.width, this.depth] = pair(p.size ?? '500,500');
     requireValue(this.width >= 1 && this.depth >= 1 && (!p.noise || p.noise === 'perlin'), 'expected positive terrain size and perlin noise');
     this.seed = integer(p.seed, 42);
+    requireValue(!p.profile || p.profile === 'alpine', 'unknown terrain profile');
+    this.alpine = p.profile === 'alpine';
     const height = num(p.height, 50, 0), octaves = integer(p.octaves, 5, 1, 10);
     const n = this.steps = integer(p.steps, 192, 2, 512);
     this.heights = new Float32Array((n + 1) ** 2);
@@ -67,6 +74,14 @@ export class Terrain {
       for (let k = 0; k < octaves; k++) {
         const f = 2 ** k;
         value += perlin(i / n * 4 * f + .32, j / n * 4 * f + .61, this.seed + k) * .62 / f;
+      }
+      if (this.alpine) {
+        // Keep a low valley floor and raise an irregular ridge around it.
+        const u = i / n, v = j / n;
+        const radius = Math.hypot(u - .5, v - .5);
+        const edge = Math.max(0, Math.min(1, (radius - .29) * 5));
+        const ridge = 1 - Math.abs(perlin(u * 9, v * 9, this.seed + 23));
+        value = value * .46 + edge * edge * (3 - 2 * edge) * (ridge * .72 + value * .19);
       }
       this.heights[j * (n + 1) + i] = height * Math.max(0, Math.min(1, value));
     }
@@ -85,7 +100,6 @@ export class Terrain {
   }
 }
 
-export const species = ['pine', 'oak', 'bush', 'rock', 'flower', 'grass', 'mushroom', 'log'] as const;
 export type Plant = { id: string, kind: string, x: number, y: number, z: number, scale: number, yaw: number, color: number, biome: string };
 type Zone = { altitude: readonly number[], slope: readonly number[], density: number, seed: number };
 function color(raw: string) {
@@ -97,8 +111,14 @@ function validKind(s: string) {
   return s;
 }
 const defaultZone: Zone = { altitude: [-1e6, 1e6], slope: [0, 90], density: 1, seed: 1 };
+function same(a: unknown, b: unknown) { return JSON.stringify(a) === JSON.stringify(b); }
+function sameGrid(a?: Float32Array, b?: Float32Array) {
+  return a === b || (!!a && !!b && a.length === b.length && a.every((v, i) => v === b[i]));
+}
+
 export class World {
   terrain?: Terrain;
+  landscape?: Landscape;
   plants = new Map<string, Plant>();
   zones = new Map<string, Zone>([['', defaultZone]]);
   water = -1e6;
@@ -112,36 +132,99 @@ export class World {
   direction = 90;
   private exclusions: { x: number, z: number, r: number }[] = [];
   private source = '';
+  // Retain the last spacing for relative additions, even across a save/load.
+  private treeGaps = new Map<string, number>();
+  private grid?: Grid;
   private counters = new Map<string, number>();
   save() { return this.source; }
 
-  // Replay into a new world so even a failed multi-line edit leaves no partial changes.
+  expand() { return expandedRecipe(compileRecipe(statements(this.source))); }
+
+  /** Verify every candidate against the actual in-memory world, including edit state. */
+  optimize(portable = false): CompactResult {
+    const recipe = compileRecipe(statements(this.source));
+    return optimizeRecipe(this.source, recipe, portable, text => {
+      const copy = new World();
+      if (copy.exec(text).startsWith('err')) return false;
+      const parsed = compileRecipe(statements(text));
+      return parsed.seed === recipe.seed && same([...recipe.macros], [...parsed.macros]) && this.equals(copy);
+    });
+  }
+
+  equals(other: World) {
+    if (this.plants.size !== other.plants.size) return false;
+    const metadata = (w: World) => [
+      w.terrain?.id, w.terrain?.seed, w.terrain?.width, w.terrain?.depth, w.terrain?.steps, w.terrain?.alpine,
+      w.time, w.clouds, w.water, w.waves, w.fog, w.haze, w.sun, w.wind, w.direction,
+      [...w.zones], [...w.counters], [...w.treeGaps], w.exclusions, w.landscape?.lake, w.landscape?.rivers, w.landscape?.village,
+    ];
+    if (!same(metadata(this), metadata(other)) ||
+        !sameGrid(this.terrain?.heights, other.terrain?.heights) ||
+        !sameGrid(this.landscape?.levels, other.landscape?.levels)) return false;
+    const iter = other.plants.values();
+    for (const a of this.plants.values()) {
+      const b = iter.next().value;
+      if (!b || a.id !== b.id || a.kind !== b.kind || a.biome !== b.biome || a.x !== b.x ||
+          a.y !== b.y || a.z !== b.z || a.yaw !== b.yaw || a.scale !== b.scale || a.color !== b.color) return false;
+    }
+    return true;
+  }
+
+  // Commit only after every edit and query succeeded. Read-only queries can
+  // inspect the live state, and consecutive edits share one generation pass.
   exec(input: string): string {
-    const lines = input.split(/[;\n]/).map(s => s.trim()).filter(Boolean);
-    const next = new World();
-    let line = '';
+    const edits = statements(this.source);
+    let current: World = this, applied = edits.length;
+    const out: string[] = [];
+    const flush = () => {
+      if (applied === edits.length) return;
+      const next = new World();
+      next.rebuild(edits, applied, out);
+      current = next;
+      applied = edits.length;
+    };
     try {
-      const out: string[] = [];
-      const edits = this.source ? this.source.split('\n') : [];
-      const readOnly = lines.every(s => s === 'check world' || s === 'save' || s.startsWith('preview '));
-      const w = readOnly ? this : next;
-      if (!readOnly) for (line of edits) w.apply(line);
-      for (line of lines) {
-        if (line === 'check world') out.push(JSON.stringify(w.check()));
-        else if (line === 'save') out.push(edits.join('\n'));
-        else if (line.startsWith('preview ')) out.push(w.fix(line.slice(8), true));
-        else {
-          const result = w.apply(line);
-          if (result) out.push(result);
+      for (const line of statements(input)) {
+        if (!/^(check world|save|expand|compact( portable)?|tokens|help|preview .+)$/.test(line)) {
           edits.push(line);
+          continue;
+        }
+        flush();
+        if (line === 'help') out.push(worldHelp);
+        else if (line === 'check world') out.push(JSON.stringify(current.check()));
+        else if (line === 'save') out.push(current.save());
+        else if (line === 'expand') out.push(current.expand());
+        else if (line.startsWith('preview ')) out.push(current.fix(line.slice(8), true));
+        else {
+          const report = current.optimize(line === 'compact portable');
+          out.push(line === 'tokens' ? `o200k_base ${report.before} -> ${report.after} verified` : report.source);
         }
       }
-      if (!readOnly) {
-        next.source = edits.join('\n');
-        Object.assign(this, next);
+      flush();
+      if (current !== this) Object.assign(this, current);
+      return out.length ? out.join('\n') : 'ok';
+    } catch (e) { return 'err ' + (e as Error).message; }
+  }
+
+  private rebuild(lines: string[], applied: number, out: string[]) {
+    const { ops, features } = compileRecipe(lines);
+    let sea = -1e6;
+    if (features.length) for (const { line } of ops) {
+      if (/^\+\w+\s+water(?:\s|$)/.test(line)) {
+        sea = num(options(line.split(/\s+/).slice(2), 'level waves').level, 0);
       }
-      return out.join('\n') || 'ok';
-    } catch (e) { return 'err ' + line + ' — ' + (e as Error).message; }
+    }
+    for (const { line, at } of ops) {
+      try {
+        if (/^(lake|river|village)( |$)/.test(line)) continue;
+        const before = this.terrain;
+        const result = this.apply(line);
+        if (!before && this.terrain && features.length) this.landscape = new Landscape(this.terrain, features, sea);
+        if (result && at >= applied) out.push(result);
+      } catch (e) { throw Error(`L${at + 1} ${lines[at]} — ${(e as Error).message}`); }
+    }
+    this.grid = undefined;
+    this.source = lines.join('\n');
   }
 
   private apply(line: string) {
@@ -152,7 +235,7 @@ export class World {
       switch (arg) {
         case 'terrain':
           requireValue(!this.terrain, 'only one terrain per world');
-          this.terrain = new Terrain(id, options(rest, 'size height octaves steps seed noise'));
+          this.terrain = new Terrain(id, options(rest, 'size height octaves steps seed noise profile'));
           return;
         case 'biome': {
           const p = options(rest, 'surface altitude slope density seed');
@@ -180,8 +263,13 @@ export class World {
         default: throw Error('unknown world type');
       }
     }
+    if (cmd === 'trees') {
+      requireValue(!rest.length && /^[+-]\d+(?:\.\d+)?%$/.test(arg), 'expected trees +20% or trees -10%');
+      return this.resizeTrees(num(arg.slice(0, -1), 0, -100, 1e6));
+    }
     if (cmd === 'scatter') return this.scatter(validKind(arg), options(rest, 'count scale seed biome surface spacing area center yaw palette prefix'));
     if (cmd === 'fix') {
+      this.grid = undefined;
       requireValue(!rest.length, 'expected fix category');
       return this.fix(arg, false);
     }
@@ -193,6 +281,7 @@ export class World {
       return;
     }
     if (cmd === 'remove') {
+      this.grid = undefined;
       const p = options([arg, ...rest], 'type center radius');
       const [x, z] = pair(p.center ?? '0,0'), radius = num(p.radius, 1e6, 0);
       if (p.type) validKind(p.type);
@@ -210,6 +299,7 @@ export class World {
       const key = cmd.slice(1), many = key.endsWith('*');
       const p = options([arg, ...rest].filter(Boolean), cmd.startsWith('-') ? '' : 'scale color leaves.color xz y');
       requireValue(key && (cmd.startsWith('-') || Object.keys(p).length), 'expected selector and edit');
+      if (cmd.startsWith('-') || p.xz) this.grid = undefined;
       let changed = 0;
       for (const [id, t] of this.plants) {
         if (many ? !id.startsWith(key.slice(0, -1)) : id !== key) continue;
@@ -229,6 +319,33 @@ export class World {
     throw Error('unknown world command');
   }
 
+  private resizeTrees(percent: number) {
+    if (percent < 0) this.grid = undefined;
+    const groups = new Map<string, Plant[]>();
+    for (const t of this.plants.values()) {
+      if (t.kind !== 'pine' && t.kind !== 'oak') continue;
+      const key = t.kind + '/' + t.biome;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key)!.push(t);
+    }
+    requireValue(groups.size, 'no trees to resize');
+    let total = 0, adjusted = 0;
+    for (const [key, trees] of groups) {
+      total += trees.length;
+      const target = Math.round(total * (100 + percent) / 100);
+      let delta = target - adjusted - trees.length;
+      adjusted = target;
+      if (delta < 0) for (const t of trees.slice(delta)) this.plants.delete(t.id);
+      while (delta > 0) {
+        const count = Math.min(100000, delta);
+        this.scatter(trees[0]!.kind, {
+          count: String(count), biome: trees[0]!.biome, spacing: String(this.treeGaps.get(key) ?? 1)
+        });
+        delta -= count;
+      }
+    }
+  }
+
   private scatter(kind: string, p: Options) {
     const land = this.terrain, biome = p.biome ?? '', zone = this.zones.get(biome);
     requireValue(land && zone && (!p.surface || p.surface === land.id), 'unknown terrain or biome');
@@ -246,13 +363,17 @@ export class World {
     const palette = p.palette?.split(',').map(color);
     const yaw = num(p.yaw, 360, 0, 360), gap = num(p.spacing, 1, .01);
     requireValue(zone.density > 0, 'biome density is zero');
-    const grid = new Grid(gap);
-    for (const t of this.plants.values()) grid.add(t);
+    if (kind === 'pine' || kind === 'oak') this.treeGaps.set(kind + '/' + biome, gap);
+    if (this.grid?.gap !== gap) {
+      this.grid = new Grid(gap);
+      for (const t of this.plants.values()) this.grid.add(t);
+    }
+    const grid = this.grid;
     let placed = 0;
     for (let tries = 0; tries < count * 64 && placed < count; tries++) {
       const x = cx + (point() - .5) * w, z = cz + (point() - .5) * d;
       const { y, slope } = land.sample(x, z);
-      if (y < this.water || !fits(zone, y, slope) || grid.near(x, z)) continue;
+      if (y < this.water || !fits(zone, y, slope) || this.landscape?.blocked(x, z) || grid.near(x, z)) continue;
       if (this.exclusions.some(o => (o.x - x) ** 2 + (o.z - z) ** 2 < o.r ** 2)) continue;
       if (zone.density < 1 && .5 + perlin(x / w * 9, z / d * 9, zone.seed) >= zone.density) continue;
       const id = prefix + '_' + (++index);
@@ -277,7 +398,7 @@ export class World {
       const zone = this.zones.get(t.biome)!;
       if (t.y > y + .001) issues.floating.push(t.id);
       if (t.y < y - .001) issues.underground.push(t.id);
-      if (t.y < this.water) issues.underwater.push(t.id);
+      if (t.y < Math.max(this.water, this.landscape?.level(t.x, t.z) ?? -Infinity)) issues.underwater.push(t.id);
       if (slope < zone.slope[0]! || slope > zone.slope[1]!) issues.slopes.push(t.id);
       if (y < zone.altitude[0]! || y > zone.altitude[1]!) issues.altitude.push(t.id);
       if (grid.near(t.x, t.z)) issues.collisions.push(t.id);
@@ -286,7 +407,9 @@ export class World {
     return issues;
   }
   check() {
-    return { objects: this.plants.size, ...Object.fromEntries(Object.entries(this.problems()).map(([k, v]) => [k, v.length])) };
+    const plan = this.landscape;
+    const features = plan ? { houses: plan.village?.houses.length ?? 0, rivers: plan.rivers.length, lakes: Number(!!plan.lake) } : {};
+    return { objects: this.plants.size, ...features, ...Object.fromEntries(Object.entries(this.problems()).map(([k, v]) => [k, v.length])) };
   }
   private fix(key: string, preview: boolean) {
     const issues = this.problems();
@@ -306,7 +429,7 @@ function fits(zone: Zone, y: number, slope: number) {
 }
 class Grid {
   cells = new Map<string, Plant[]>();
-  constructor(private gap: number) { }
+  constructor(readonly gap: number) { }
   add(t: Plant) {
     const key = Math.floor(t.x / this.gap) + ',' + Math.floor(t.z / this.gap);
     const bucket = this.cells.get(key);

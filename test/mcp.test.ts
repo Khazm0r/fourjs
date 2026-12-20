@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { build } from 'esbuild';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { VERSION, Scene, exec } from '../src';
+import { VERSION, Scene, exec, tokenCount } from '../src';
 import { renderPng } from '../mcp/shot';
 
 let base: string;
@@ -62,11 +62,15 @@ afterAll(async () => {
 });
 
 describe('MCP server', () => {
-  it('offers two tools, and `four` carries the grammar', async () => {
+  it('offers a short guide and serves the full grammar on demand', async () => {
     expect(client.getServerVersion()).toEqual({ name: 'four.js', version: VERSION });
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name)).toEqual(['four', 'shot']);
     expect(tools[0]?.description).toContain('+id type k=v');
+    expect(tokenCount(tools[0]!.description!)).toBeLessThan(320);
+    expect((await call('help short')).text).toContain('@x,y,z');
+    expect((await call('help patterns')).text).toContain('heights');
+    expect((await call('help all')).text).toBe(exec(new Scene(), 'help all'));
     for (const verb of ['prefab', 'grid', 'repeat', 'circle', 'path', 'scatter', 'check', 'distance', 'nearest']) {
       expect(tools[0]?.description).toContain(`\n${verb} `);
     }
@@ -75,6 +79,10 @@ describe('MCP server', () => {
   it('runs batches and keeps the scene between calls', async () => {
     expect(await call('+car group; +car/body box size=2,.5,1 color=red')).toEqual({ text: 'ok r1', isError: false });
     expect((await call('bounds car')).text).toBe('car min=-1,-.25,-.5 max=1,.25,.5');
+    const replay = new Scene();
+    expect(exec(replay, (await call('pack')).text)).toBe('ok r1');
+    expect(exec(replay, 'get')).toBe((await call('get')).text);
+    expect((await call('rev')).text).toBe('r1');
   });
 
   it('marks failed batches as errors and changes nothing', async () => {
@@ -169,5 +177,14 @@ it('keeps world recipes separate from the live scene', async () => {
   expect((await call('world check world')).text).toContain('"objects":20');
   expect((await call('world save')).text).toBe(source);
   expect(await call('rev')).toEqual(before);
+  expect((await call('world compact')).text).toBe('terrain steps=8\noak 20');
   expect((await call('world reset')).isError).toBe(false);
+  expect((await call('world alpine 4km2 seed=42; forest mixed 100; village 10')).text).toBe('ok');
+  expect((await call('world check world')).text).toContain('"houses":10');
+  expect((await call('world tokens')).text).toMatch(/verified$/);
+  expect((await call('world expand')).text).toContain('scatter pine count=75');
+  expect((await call('world use missing')).isError).toBe(true);
+  expect((await call('world reset')).isError).toBe(false);
+  expect((await call('world help')).text).toContain('forest mixed');
+  expect(await call('rev')).toEqual(before);
 });

@@ -76,7 +76,7 @@ describe('PNG export', () => {
   }, 35_000);
 
   it('samples the first keyframe and the requested time identically to the renderer', () => {
-    expect(VERSION).toBe('0.2.0');
+    expect(VERSION).toBe('0.5.0');
     const s = new Scene();
     exec(s, '+b box; +cam camera pos=0,0,6; +a anim target=b prop=pos.x from=1.5 to=-1.5 dur=2');
     const expected = (t: number) => encodePng(64, 36, renderImage(animate(s.nodes, t), 64, 36).data);

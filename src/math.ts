@@ -203,7 +203,7 @@ export function invert(m: Mat4): Mat4 | null {
 }
 
 /** Inverse transpose of the upper 3x3 (translation dropped), as a Mat4. Identity if singular. */
-export function normalMatrix(m: Mat4): Mat4 {
+export function normalMatrix(m: Mat4, out: Mat4 = new Float32Array(16)): Mat4 {
   const a = m[0]!, b = m[1]!, c = m[2]!;
   const d = m[4]!, e = m[5]!, f = m[6]!;
   const g = m[8]!, h = m[9]!, i = m[10]!;
@@ -211,9 +211,12 @@ export function normalMatrix(m: Mat4): Mat4 {
   const c1 = f * g - d * i;
   const c2 = d * h - e * g;
   const det = a * c0 + b * c1 + c * c2;
-  if (!Number.isFinite(det) || Math.abs(det) < 1e-20) return identity();
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-20) {
+    out.set(identity());
+    return out;
+  }
   const s = 1 / det;
-  const out = new Float32Array(16);
+  out[3] = out[7] = out[11] = out[12] = out[13] = out[14] = 0;
   // The inverse transpose is the cofactor matrix divided by the determinant.
   out[0] = c0 * s;
   out[1] = c1 * s;

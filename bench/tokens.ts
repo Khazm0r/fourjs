@@ -12,6 +12,7 @@ import { Scene } from '../src/scene';
 import { exec } from '../src/lang';
 import { bounds } from '../src/query';
 import { TASKS } from './tasks';
+import { guide } from '../mcp/guide';
 
 const count = (s: string): number => encode(s).length;
 
@@ -111,6 +112,9 @@ const lines: string[] = [
   '## Reference cost',
   '',
   `The seven jobs use ${fourTotal} tokens with four.js and ${threeTotal} with three.js.`,
+  `The default four tool guide without viewer or file warnings adds ${count(guide)} tokens if shown once, for ${fourTotal + count(guide)} in total.`,
+  '',
+  'For comparison, the following scenario starts with the complete reference instead of the short guide.',
   `Reading the full four.js reference (\`help all\`) once adds **${referenceTokens} tokens**.`,
   `That brings the total to ${includingReference} tokens, ${Math.abs(includingReference - threeTotal)} ${includingReference <= threeTotal ? 'fewer' : 'more'} than three.js.`,
   'This calculation assumes the agent already knows three.js and receives the four.js reference once.',
@@ -123,6 +127,7 @@ const lines: string[] = [
   '- Only the animation task includes a render loop. The three.js code uses shared materials and loops.',
   '- Bounds catch placement errors. They cannot establish pixel equivalence.',
   '- For larger layouts, see [manual copies and generated trees](layout-tokens.md).',
+  '- For six independent scenes, two tokenizers and full object checks, see [scene measurements](scene-tokens.md).',
   '',
 ];
 
